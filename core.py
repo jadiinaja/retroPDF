@@ -809,6 +809,27 @@ class PdfDoc:
                 found.append((-(index + 1), box))
         return found
 
+    def _picture(self, xref: int, mask_xref: int):
+        """Gambar di dalam PDF -> gambar RGBA, lengkap dengan transparansinya."""
+
+        def read(number):
+            pix = pymupdf.Pixmap(self.doc, number)
+            if pix.colorspace is not None and pix.colorspace.n != 3 and number == xref:
+                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+            mode = {1: "L", 2: "LA", 3: "RGB", 4: "RGBA"}[pix.n]
+            return Image.frombytes(mode, (pix.width, pix.height), pix.samples, "raw", mode, pix.stride)
+
+        if pymupdf.Pixmap(self.doc, xref).colorspace is None:
+            raise ValueError("Jenis gambar ini belum bisa dipindah")
+        picture = read(xref).convert("RGBA")
+        if mask_xref:  # topeng transparansi; ukurannya boleh berbeda dari gambarnya
+            mask = read(mask_xref).getchannel(0)
+            if mask.size != picture.size:
+                size = (max(mask.width, picture.width), max(mask.height, picture.height))
+                picture, mask = picture.resize(size, Image.LANCZOS), mask.resize(size, Image.LANCZOS)
+            picture.putalpha(mask)
+        return picture
+
     def _lift(self, page_no: int, key: int) -> tuple:
         """Cabut satu gambar dari isi halaman; kembalikan (kotak view, gambar tampak)."""
         page = self.doc[page_no]
@@ -820,14 +841,7 @@ class PdfDoc:
         nth = sum(1 for other in infos[: -key - 1] if other["xref"] == xref)
         entries = [i for i in page.get_images(full=True) if i[0] == xref and i[9] == 0]
         item = entries[0]
-        pix = pymupdf.Pixmap(self.doc, xref)
-        if pix.colorspace is None:
-            raise ValueError("Jenis gambar ini belum bisa dipindah")
-        if pix.colorspace.n != 3:
-            pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-        if item[1]:  # topeng transparansi
-            pix = pymupdf.Pixmap(pix, pymupdf.Pixmap(self.doc, item[1]))
-        picture = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGBA")
+        picture = self._picture(xref, item[1])
         box = pymupdf.Rect(info["bbox"]) * page.rotation_matrix
 
         stream_xref = page.get_contents()[0]

@@ -358,6 +358,40 @@ class CoreTest(unittest.TestCase):
             self.pdf.delete_image(0, self.pdf.content_images(0)[1][0])
             self.assertEqual(len(self.pdf.content_images(0)), 1)
 
+    def test_lift_image_with_unusual_mask(self):
+        import numpy as np
+
+        width, height = 120, 80
+        alpha = np.zeros((height, width), np.uint8)
+        alpha[20:60, 30:90] = 255
+
+        def view(page):
+            return np.frombuffer(page.get_pixmap(alpha=False).samples, np.uint8).astype(int)
+
+        kinds = {
+            "/DeviceRGB": bytes((150, 80, 200)),
+            "/DeviceGray": bytes((90,)),
+            "/DeviceCMYK": bytes((60, 150, 0, 20)),
+        }
+        for space, color in kinds.items():
+            for step in (1, 2):  # topeng seukuran gambar, atau separuhnya
+                mask_data = alpha[::step, ::step]
+                self.pdf = PdfDoc()
+                doc = self.pdf.doc
+                page = doc.new_page(width=300, height=200)
+                xref = page.insert_image((60, 50, 180, 130), pixmap=page.get_pixmap())
+                mask = doc.get_new_xref()
+                size = "<< /Type /XObject /Subtype /Image /BitsPerComponent 8 /Width %d /Height %d /ColorSpace %s >>"
+                doc.update_object(mask, size % (mask_data.shape[1], mask_data.shape[0], "/DeviceGray"))
+                doc.update_stream(mask, mask_data.tobytes())
+                doc.update_object(xref, (size % (width, height, space))[:-2] + "/SMask %d 0 R >>" % mask)
+                doc.update_stream(xref, color * (width * height))
+                before = view(doc[0])
+                (key, box), = self.pdf.content_images(0)
+                self.pdf.move_image(0, key, tuple(box))
+                changed = (np.abs(view(self.pdf.doc[0]) - before) > 40).mean()
+                self.assertLess(changed, 0.005, (space, step))
+
     def test_scan_background_is_not_movable(self):
         page = self.pdf.doc[0]
         page.insert_image(page.rect, pixmap=page.get_pixmap())
