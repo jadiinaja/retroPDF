@@ -12,6 +12,10 @@ Aplikasi desktop gratis untuk melihat, menggabungkan, dan mengedit PDF di Window
 - **Ekspor:** Word, Excel, PowerPoint (satu halaman menjadi satu slide gambar), PNG, teks, dan gambar di dalam dokumen.
 - **OCR:** memakai OCR bawaan Windows, tanpa pemasangan tambahan.
 
+## Memasang
+
+Unduh `retroPDF-Setup.exe` dari halaman [Releases](https://github.com/jadiinaja/retroPDF/releases), lalu klik dua kali. Untuk Windows 64-bit.
+
 ## Menjalankan dari kode sumber
 
 Memerlukan Python 3.
@@ -28,6 +32,8 @@ python app.py
 ```
 
 Hasilnya ada di `%LOCALAPPDATA%\retroPDF\app\retroPDF`. Salin seluruh folder itu jika ingin dipindahkan.
+
+Untuk membuat pemasang `retroPDF-Setup.exe`, pasang [Inno Setup 6](https://jrsoftware.org/isinfo.php), jalankan `build.ps1`, lalu buka `installer.iss` dan pilih Compile.
 
 ## Tes
 
