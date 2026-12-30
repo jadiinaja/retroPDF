@@ -8,7 +8,7 @@ Aplikasi desktop gratis untuk melihat, menggabungkan, dan mengedit PDF di Window
 - **Klik kanan** pada thumbnail atau halaman: salin/tempel antar dokumen, duplikat, ukuran halaman, putar, potong, hapus, ekstrak, OCR, cetak, dan sensor halaman.
 - **Halaman:** gabung (append) PDF dan gambar, sisipkan, susun ulang dengan diseret, hapus, putar, potong, ganti, ekstrak, pisah.
 - **Edit:** klik tulisan lalu ketik langsung di halaman (termasuk halaman hasil scan), tambah teks, stabilo, garis bawah, coret, catatan, kotak, gambar tanda tangan (bisa digeser dan diubah ukurannya, termasuk gambar yang sudah ada di PDF lewat alat Edit), sensor permanen.
-- **Dokumen:** isi formulir, watermark, header/footer, nomor halaman, Bates number, tautan, password, kompres, cari, cetak. Muncul peringatan bila PDF berisi script atau lampiran, dengan tombol Bersihkan (bukan pemindai virus).
+- **Dokumen:** isi formulir, watermark, header/footer, nomor halaman, Bates number, tautan, password, kompres, cari, cetak. Muncul peringatan bila PDF berisi script atau lampiran, dengan tombol Bersihkan (bukan pemindai virus). Juga diingatkan bila halaman dari PDF ber-password masuk ke dokumen tanpa password.
 - **Ekspor:** Word, Excel, PowerPoint (satu halaman menjadi satu slide gambar), PNG, teks, dan gambar di dalam dokumen.
 - **OCR:** memakai OCR bawaan Windows, tanpa pemasangan tambahan.
 

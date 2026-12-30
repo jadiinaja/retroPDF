@@ -39,6 +39,28 @@ class AppTest(unittest.TestCase):
             w.compress()
         self.assertTrue(w.pdf.dirty)
 
+    def test_warns_when_locked_pages_lose_password(self):
+        w = self.window
+        locked = str(self.dir / "kunci.pdf")
+        source = app.PdfDoc()
+        source.doc.new_page()
+        source.set_password("k")
+        source.save(locked)
+        with patch.object(app, "QMessageBox") as box, patch.object(w, "ask_password", return_value="k"):
+            w.add_files([str(self.dir / "a.pdf")])  # berkas biasa: tanpa peringatan
+            self.assertFalse(box.called)
+            w.add_files([locked])
+            self.assertEqual(box.call_count, 1)
+            self.assertIn("kunci.pdf", box.call_args.args[2])
+            w.pdf.set_password("sudah")  # dokumen sudah terkunci: tidak perlu diingatkan
+            w.add_files([locked])
+            self.assertEqual(box.call_count, 1)
+            # salin dari dokumen terkunci, tempel ke dokumen tanpa password
+            w.copy_pages([0])
+            w.pdf.set_password(None)
+            w.paste_pages(0)
+            self.assertEqual(box.call_count, 2)
+
     def test_thumbnails_are_drawn_later(self):
         w = self.window
         while w.thumb_queue:

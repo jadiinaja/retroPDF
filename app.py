@@ -351,6 +351,7 @@ class MainWindow(QMainWindow):
         self.docs = [DocState(self.pdf)]
         self.cur = 0
         self.page_clip: bytes | None = None
+        self.clip_locked = False  # halaman yang disalin berasal dari dokumen ber-password
         self.thumb_width = 120
         self.crop_scope: list[int] | None = None
         self.page = 0
@@ -1202,9 +1203,37 @@ class MainWindow(QMainWindow):
         paths, _ = QFileDialog.getOpenFileNames(self, "Pilih berkas (urut sesuai nama)", "", ANY_FILTER)
         return paths
 
-    def add_files(self, paths: list[str], at: int | None = None):
-        if self.guard(lambda: self.pdf.append(paths, at, self.ask_password)):
+    def merge(self, operation):
+        """Jalankan operation(password_for) yang memasukkan berkas lain, lalu beri peringatan."""
+        locked = []
+
+        def ask(path):
+            locked.append(Path(path).name)
+            return self.ask_password(path)
+
+        if self.guard(lambda: operation(ask)):
+            self.warn_unlocked(locked)
             self.warn_risky()
+
+    def warn_unlocked(self, sources: list[str]):
+        """Isi dari berkas terkunci masuk ke dokumen tanpa password: beri tahu sebelum disimpan."""
+        if not sources or self.pdf.password:
+            return
+        box = QMessageBox(
+            QMessageBox.Icon.Warning,
+            "retroPDF",
+            f"{', '.join(sources)} dilindungi password, tetapi dokumen ini tidak.\n\n"
+            "Bila disimpan, halaman tersebut bisa dibuka tanpa password.",
+            parent=self,
+        )
+        lock = box.addButton("Atur Password", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(box.addButton("Biarkan", QMessageBox.ButtonRole.RejectRole))
+        box.exec()
+        if box.clickedButton() is lock:
+            self.password()
+
+    def add_files(self, paths: list[str], at: int | None = None):
+        self.merge(lambda ask: self.pdf.append(paths, at, ask))
 
     def append(self):
         paths = self.pick_files()
@@ -1251,8 +1280,7 @@ class MainWindow(QMainWindow):
             return
         path, _ = QFileDialog.getOpenFileName(self, "Pilih pengganti halaman ini", "", ANY_FILTER)
         if path:
-            if self.guard(lambda: self.pdf.replace_page(self.page, path, self.ask_password)):
-                self.warn_risky()
+            self.merge(lambda ask: self.pdf.replace_page(self.page, path, ask))
 
     def split(self):
         if not self.need_doc():
@@ -1325,13 +1353,15 @@ class MainWindow(QMainWindow):
     # ---------- menu klik kanan ----------
     def copy_pages(self, pages: list[int]):
         self.page_clip = self.pdf.copy_pages(pages)
+        self.clip_locked = bool(self.pdf.password)
         self.statusBar().showMessage(f"{len(pages)} halaman disalin. Tempel lewat klik kanan.", 6000)
 
     def paste_pages(self, at: int):
         if self.page_clip is None:
             return
         self.page = at
-        self.guard(lambda: self.pdf.paste_pages(self.page_clip, at))
+        if self.guard(lambda: self.pdf.paste_pages(self.page_clip, at)) and self.clip_locked:
+            self.warn_unlocked(["Halaman yang disalin"])
 
     def duplicate_pages(self, pages: list[int]):
         data = self.pdf.copy_pages(pages)
