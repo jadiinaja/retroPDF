@@ -1,12 +1,19 @@
 """Operasi PDF untuk retroPDF (tanpa ketergantungan pada antarmuka)."""
 
+import asyncio
 import io
+import math
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
+import cv2
+import numpy as np
 import pymupdf
+from fontTools.ttLib import TTCollection, TTFont
 
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}
 MAX_UNDO = 30
@@ -25,6 +32,11 @@ FAMILIES = {
     "arial": ("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
 }
 
+FONT_CHOICES = [
+    "Arial", "Times New Roman", "Calibri", "Cambria", "Tahoma",
+    "Verdana", "Georgia", "Segoe UI", "Courier New",
+]
+
 
 @dataclass
 class TextRun:
@@ -38,6 +50,45 @@ class TextRun:
     size: float
     color: int
     flags: int
+    angle: float = 0  # arah tulisan pada halaman sebelum diputar
+
+
+@dataclass
+class ScanArea:
+    """Hasil analisis piksel di area teks pada halaman scan (koordinat view)."""
+
+    ink: tuple  # kotak tinta: x0, y0, x1, y1
+    baseline: float
+    size: float
+    color: tuple
+    background: tuple
+
+
+def _key(name: str) -> str:
+    return "".join(c for c in name.split("+")[-1].lower() if c.isalnum())
+
+
+@lru_cache(maxsize=1)
+def installed_fonts() -> dict:
+    """Nama PostScript/lengkap -> (berkas, nomor) untuk semua font terpasang."""
+    found = {}
+    local = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "Windows" / "Fonts"
+    for folder in (FONT_DIR, local):
+        for path in folder.glob("*.[ot]t[fc]"):
+            try:
+                with open(path, "rb") as file:
+                    if path.suffix.lower() == ".ttc":
+                        faces = TTCollection(file, lazy=True).fonts
+                    else:
+                        faces = [TTFont(file, lazy=True)]
+                    for number, face in enumerate(faces):
+                        for name_id in (6, 4):
+                            name = face["name"].getDebugName(name_id)
+                            if name:
+                                found.setdefault(_key(name), (path, number))
+            except Exception:
+                continue
+    return found
 
 
 def system_font(name: str, flags: int) -> Path:
@@ -53,6 +104,68 @@ def system_font(name: str, flags: int) -> Path:
         else:
             family = FAMILIES["arial"]
     return FONT_DIR / family[(1 if bold else 0) + (2 if italic else 0)]
+
+
+def plain_family(name: str) -> str:
+    low = name.split("+")[-1].lower()
+    for word in ("bold", "italic", "oblique"):
+        low = low.replace(word, "")
+    return low
+
+
+def run_style(run: TextRun) -> int:
+    """Bit tebal (16) dan miring (2) dari sebuah potongan teks."""
+    low = run.font.lower()
+    bold = run.flags & 16 or "bold" in low
+    italic = run.flags & 2 or "italic" in low or "oblique" in low
+    return (16 if bold else 0) | (2 if italic else 0)
+
+
+@lru_cache(maxsize=64)
+def load_font(path: Path) -> pymupdf.Font:
+    return pymupdf.Font(fontfile=str(path)) if path.exists() else pymupdf.Font("helv")
+
+
+@lru_cache(maxsize=256)
+def _sample(path: Path, text: str):
+    """Tulis teks dengan sebuah font (ukuran 40), kembalikan potongan tintanya."""
+    font = load_font(path)
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=font.text_length(text, 40) + 80, height=140)
+        writer = pymupdf.TextWriter(page.rect)
+        writer.append((40, 80), text, font=font, fontsize=40)
+        writer.write_text(page)
+        pix = page.get_pixmap(colorspace=pymupdf.csGRAY, alpha=False)
+    ink = 255 - np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.stride)[:, : pix.width]
+    ys, xs = np.nonzero((ink > 100).any(axis=1))[0], np.nonzero((ink > 100).any(axis=0))[0]
+    return ink[ys[0] : ys[-1] + 1, xs[0] : xs[-1] + 1] if len(ys) else None
+
+
+def windows_ocr(image: np.ndarray) -> list[list[tuple]]:
+    """OCR bawaan Windows. Gambar BGRA -> baris berisi (teks, x, y, lebar, tinggi)."""
+    from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
+    from winrt.windows.media.ocr import OcrEngine
+    from winrt.windows.storage.streams import DataWriter
+
+    async def recognize():
+        engine = OcrEngine.try_create_from_user_profile_languages()
+        if engine is None:
+            raise RuntimeError("Bahasa OCR belum terpasang di Pengaturan Windows")
+        writer = DataWriter()
+        writer.write_bytes(image.tobytes())
+        bitmap = SoftwareBitmap.create_copy_from_buffer(
+            writer.detach_buffer(), BitmapPixelFormat.BGRA8, image.shape[1], image.shape[0]
+        )
+        result = await engine.recognize_async(bitmap)
+        lines = []
+        for line in result.lines:
+            boxes = [(w.text, w.bounding_rect) for w in line.words]
+            lines.append([(t, r.x, r.y, r.width, r.height) for t, r in boxes])
+        return lines
+
+    # utas terpisah: utas antarmuka tidak boleh menunggu operasi WinRT
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(lambda: asyncio.run(recognize())).result()
 
 
 def parse_ranges(spec: str, count: int) -> list[int]:
@@ -117,7 +230,7 @@ class PdfDoc:
     def save(self, path: str, compress: bool = False):
         if not len(self.doc):
             raise ValueError("Dokumen kosong")
-        options = {"garbage": 4 if compress else 1, "deflate": True}
+        options = {"garbage": 4 if compress else 3, "deflate": True}
         if compress:
             options.update(deflate_images=True, deflate_fonts=True, use_objstms=True)
         if self.password:
@@ -210,6 +323,46 @@ class PdfDoc:
             raise ValueError("Urutan halaman tidak lengkap")
         self.change(lambda: self.doc.select(order))
 
+    def replace_page(self, page_no: int, path: str, password_for=None):
+        """Ganti satu halaman dengan isi berkas lain."""
+
+        def run():
+            try:
+                src = open_as_pdf(path)
+            except PermissionError:
+                src = open_as_pdf(path, password_for(path) if password_for else None)
+            with src:
+                count = len(src)
+                self.doc.insert_pdf(src, start_at=page_no)
+            self.doc.delete_page(page_no + count)
+
+        self.change(run)
+
+    def crop(self, page_no: int, rect, pages: list[int]):
+        """Potong tepi halaman sesuai kotak yang digambar di page_no."""
+
+        def run():
+            view = pymupdf.Rect(rect)
+            for i in pages:
+                page = self.doc[i]
+                area = (view & page.rect) * page.derotation_matrix
+                origin = page.cropbox.tl
+                area = pymupdf.Rect(area.tl + origin, area.br + origin) & page.mediabox
+                if area.width < 10 or area.height < 10:
+                    raise ValueError("Area potong terlalu kecil")
+                page.set_cropbox(area)
+
+        self.change(run)
+
+    def add_link(self, page_no: int, rect, url: str):
+        def run():
+            page = self.doc[page_no]
+            target = url if url.startswith(("http://", "https://", "mailto:")) else "https://" + url
+            area = pymupdf.Rect(rect) * page.derotation_matrix
+            page.insert_link({"kind": pymupdf.LINK_URI, "from": area, "uri": target})
+
+        self.change(run)
+
     def extract(self, pages: list[int], path: str):
         with pymupdf.open() as out:
             for i in pages:
@@ -232,37 +385,46 @@ class PdfDoc:
     def to_page(self, page_no: int, shape):
         return shape * self.doc[page_no].derotation_matrix
 
-    def text_run_at(self, page_no: int, point) -> TextRun | None:
-        p = self.to_page(page_no, pymupdf.Point(point))
+    def text_runs(self, page_no: int) -> list[TextRun]:
+        """Semua teks yang terlihat, dipecah per baris dan per gaya."""
+        page = self.doc[page_no]
+        hidden = [pymupdf.Rect(t["bbox"]) for t in page.get_texttrace() if t["type"] == 3]
         flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
-        for block in self.doc[page_no].get_text("dict", flags=flags)["blocks"]:
+        found = []
+        for block in page.get_text("dict", flags=flags)["blocks"]:
             for line in block.get("lines", []):
-                if abs(line["dir"][0] - 1) > 0.01:
-                    continue
-                runs = []
+                dx, dy = line["dir"]
+                if max(abs(dx), abs(dy)) < 0.999:
+                    continue  # tulisan miring diagonal
+                groups = []
                 for span in line["spans"]:
                     key = (span["font"], round(span["size"], 1), span["color"])
-                    if runs and runs[-1][0] == key:
-                        runs[-1][1].append(span)
+                    if groups and groups[-1][0] == key:
+                        groups[-1][1].append(span)
                     else:
-                        runs.append((key, [span]))
-                for _, spans in runs:
+                        groups.append((key, [span]))
+                for _, spans in groups:
+                    text = "".join(x["text"] for x in spans).replace("\xa0", " ")
+                    if not text.strip():
+                        continue
                     box = pymupdf.Rect(spans[0]["bbox"])
                     for span in spans[1:]:
                         box |= pymupdf.Rect(span["bbox"])
-                    if box.contains(p):
-                        s = spans[0]
-                        return TextRun(
-                            page_no,
-                            "".join(x["text"] for x in spans).replace("\xa0", " "),
-                            tuple(box),
-                            tuple(s["origin"]),
-                            s["font"],
-                            s["size"],
-                            s["color"],
-                            s["flags"],
+                    middle = (box.tl + box.br) / 2
+                    if any(h.contains(middle) for h in hidden):
+                        continue
+                    s = spans[0]
+                    found.append(
+                        TextRun(
+                            page_no, text, tuple(box), tuple(s["origin"]), s["font"], s["size"],
+                            s["color"], s["flags"], round(math.degrees(math.atan2(-dy, dx))),
                         )
-        return None
+                    )
+        return found
+
+    def text_run_at(self, page_no: int, point) -> TextRun | None:
+        p = self.to_page(page_no, pymupdf.Point(point))
+        return next((r for r in self.text_runs(page_no) if pymupdf.Rect(r.bbox).contains(p)), None)
 
     def _font_for(self, run: TextRun, text: str) -> pymupdf.Font:
         """Pakai font asli bila memuat semua huruf; jika tidak, font Windows."""
@@ -280,20 +442,34 @@ class PdfDoc:
                 continue
             if all(font.has_glyph(ord(c)) for c in text if not c.isspace()):
                 return font
+        match = installed_fonts().get(_key(run.font))
+        if match and match[0].suffix.lower() != ".ttc":
+            font = pymupdf.Font(fontfile=str(match[0]))
+            if all(font.has_glyph(ord(c)) for c in text if not c.isspace()):
+                return font
         path = system_font(run.font, run.flags)
         return pymupdf.Font(fontfile=str(path)) if path.exists() else pymupdf.Font("helv")
 
-    def replace_text(self, run: TextRun, new_text: str):
+    def replace_text(self, run: TextRun, new_text: str, family=None, style=None, size=None):
+        """Ganti teks. Tanpa family/style/size, gaya aslinya dipertahankan."""
+
         def run_change():
-            font = self._font_for(run, new_text)
+            if family is None and style in (None, run_style(run)):
+                font = self._font_for(run, new_text)
+            else:
+                chosen = run_style(run) if style is None else style
+                font = load_font(system_font(family or plain_family(run.font), chosen))
             page = self.doc[run.page]
+            rotation = page.rotation
             box = pymupdf.Rect(run.bbox)
             # dipersempit agar baris di atas/bawah tidak ikut terhapus
-            trim = box.height * 0.2
-            page.add_redact_annot(
-                pymupdf.Rect(box.x0 + 0.2, box.y0 + trim, box.x1 - 0.2, box.y1 - trim),
-                fill=False,
-            )
+            if run.angle % 180 == 0:
+                trim = box.height * 0.2
+                area = box + (0.2, trim, -0.2, -trim)
+            else:
+                trim = box.width * 0.2
+                area = box + (trim, 0.2, -trim, -0.2)
+            page.add_redact_annot(area, fill=False)
             page.apply_redactions(
                 images=pymupdf.PDF_REDACT_IMAGE_NONE,
                 graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
@@ -301,20 +477,148 @@ class PdfDoc:
             if not new_text:
                 return
             page = self.doc[run.page]
-            size = run.size
-            limit = page.cropbox.width - run.origin[0] - 4
-            width = font.text_length(new_text, fontsize=size)
-            if width > limit > 0:
-                size *= limit / width
-            color = tuple(c / 255 for c in pymupdf.sRGB_to_rgb(run.color))
-            writer = pymupdf.TextWriter(page.rect, color=color)
-            writer.append(run.origin, new_text, font=font, fontsize=size)
-            rotation = page.rotation
             page.set_rotation(0)
-            writer.write_text(page)
+            x, y = run.origin
+            limit = {0: page.rect.width - x, 90: y, 180: x, 270: page.rect.height - y}[run.angle % 360] - 4
+            points = size or run.size
+            width = font.text_length(new_text, fontsize=points)
+            if width > limit > 0:
+                points *= limit / width
+            color = tuple(c / 255 for c in pymupdf.sRGB_to_rgb(run.color))
+            origin = pymupdf.Point(run.origin)
+            # ruang tulis dibuat luas: teks baru diputar setelah ditulis mendatar
+            writer = pymupdf.TextWriter(page.rect, color=color)
+            writer.append(origin, new_text, font=font, fontsize=points)
+            writer.write_text(page, morph=(origin, pymupdf.Matrix(run.angle)))
             page.set_rotation(rotation)
 
         self.change(run_change)
+
+    # ---------- halaman hasil scan ----------
+    def is_scan(self, page_no: int) -> bool:
+        page = self.doc[page_no]
+        covered = sum(
+            abs(pymupdf.Rect(i["bbox"]) * page.rotation_matrix & page.rect)
+            for i in page.get_image_info()
+        )
+        return covered > 0.8 * abs(page.rect)
+
+    def ocr_lines(self, page_no: int) -> list[tuple]:
+        """Kenali tulisan pada gambar halaman -> (teks, kotak view)."""
+        page = self.doc[page_no]
+        zoom = min(200 / 72, 9000 / max(page.rect.width, page.rect.height))
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+        rgb = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
+        found = []
+        for words in windows_ocr(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGRA)):
+            groups = []
+            for word in words:
+                last = groups[-1][-1] if groups else None
+                # jarak lebar berarti sudah pindah kolom tabel
+                if last and word[1] - (last[1] + last[3]) < 2.5 * max(word[4], last[4]):
+                    groups[-1].append(word)
+                else:
+                    groups.append([word])
+            for group in groups:
+                box = pymupdf.Rect(
+                    min(w[1] for w in group), min(w[2] for w in group),
+                    max(w[1] + w[3] for w in group), max(w[2] + w[4] for w in group),
+                )
+                found.append((" ".join(w[0] for w in group), box / zoom))
+        return found
+
+    def match_font(self, page_no: int, area: ScanArea, text: str) -> tuple:
+        """Bandingkan bentuk tulisan scan dengan font Windows -> (nama, gaya, ukuran)."""
+        if not text.strip():
+            return "Arial", 0, area.size
+        zoom = 300 / 72
+        clip = pymupdf.Rect(area.ink)
+        pix = self.doc[page_no].get_pixmap(
+            matrix=pymupdf.Matrix(zoom, zoom), clip=clip, colorspace=pymupdf.csGRAY, alpha=False
+        )
+        gray = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.stride)[:, : pix.width]
+        gray = gray.astype(np.float32)
+        ink = np.clip(np.percentile(gray, 85) - gray, 0, None)
+        shape = (max(16, min(1600, round(40 * clip.width / clip.height))), 40)
+
+        def normal(image):
+            small = cv2.GaussianBlur(cv2.resize(image, shape, interpolation=cv2.INTER_AREA), (0, 0), 1)
+            small = small - small.mean()
+            return small / (np.linalg.norm(small) or 1)
+
+        target, best = normal(ink), None
+        for name in FONT_CHOICES:
+            for style in (0, 16, 2, 18):
+                sample = _sample(system_font(name, style), text)
+                if sample is None:
+                    continue
+                height, width = sample.shape
+                stretch = abs(math.log((width / height) / (clip.width / clip.height)))
+                score = float((target * normal(sample.astype(np.float32))).sum()) - stretch
+                if best is None or score > best[0]:
+                    size = 40 * (clip.width / width if len(text) > 3 else clip.height / height)
+                    best = (score, name, style, round(size * 4) / 4)
+        return best[1:] if best else ("Arial", 0, area.size)
+
+    def scan_area(self, page_no: int, rect) -> ScanArea | None:
+        """Cari tinta di dalam kotak; perkirakan ukuran huruf dan warnanya."""
+        zoom = 300 / 72
+        page = self.doc[page_no]
+        clip = pymupdf.Rect(rect) & page.rect
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, alpha=False)
+        rgb = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3).astype(float)
+        gray = rgb @ (0.299, 0.587, 0.114)
+        paper = np.percentile(gray, 85)
+        ink = gray < paper - 60
+        # garis tabel (hampir penuh selebar/setinggi kotak) bukan huruf
+        ink[ink.mean(axis=1) > 0.85, :] = False
+        ink[:, ink.mean(axis=0) > 0.9] = False
+        rows, cols = ink.sum(axis=1), ink.sum(axis=0)
+        if rows.sum() < 10:
+            return None
+        ys, xs = np.nonzero(rows)[0], np.nonzero(cols)[0]
+        baseline = np.nonzero(rows > rows.max() * 0.35)[0][-1] + 1
+        cap = max(baseline - ys[0], 1)
+        dark = rgb[ink & (gray <= np.percentile(gray[ink], 50))]
+        light = rgb[gray > paper - 15]
+
+        def point(x, y):
+            return ((pix.x + x) / zoom, (pix.y + y) / zoom)
+
+        x0, y0 = point(xs[0], ys[0])
+        x1, y1 = point(xs[-1] + 1, ys[-1] + 1)
+        return ScanArea(
+            (x0, y0, x1, y1),
+            point(0, baseline)[1],
+            round(float(cap / zoom / 0.72) * 2) / 2,
+            tuple(float(v) / 255 for v in np.median(dark, axis=0)),
+            tuple(float(v) / 255 for v in np.median(light, axis=0)),
+        )
+
+    def replace_scan(self, page_no: int, area: ScanArea, text: str, font_name: str, flags: int, size: float):
+        """Timpa tulisan pada gambar scan dengan teks baru."""
+
+        def run():
+            font = load_font(system_font(font_name, flags))
+            page = self.doc[page_no]
+            box = pymupdf.Rect(area.ink) + (-0.8, -0.8, 0.8, 0.8)
+            page.add_redact_annot(box * page.derotation_matrix, fill=area.background)
+            page.apply_redactions(
+                images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
+                graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+            )
+            if not text:
+                return
+            page = self.doc[page_no]
+            origin = pymupdf.Point(area.ink[0], area.baseline) * page.derotation_matrix
+            rotation = page.rotation
+            page.set_rotation(0)
+            writer = pymupdf.TextWriter(page.rect, color=area.color)
+            writer.append(origin, text, font=font, fontsize=size)
+            writer.write_text(page, morph=(origin, pymupdf.Matrix(rotation)))
+            page.set_rotation(rotation)
+
+        self.change(run)
 
     def add_text(self, page_no: int, point, text: str, size: float, color=(0, 0, 0)):
         def run():
@@ -440,14 +744,22 @@ class PdfDoc:
 
         self.change(run)
 
-    def page_numbers(self, template: str = "{n} / {total}", size: float = 10):
+    def stamp(self, template: str, position: str = "bc", size: float = 10, start: int = 1, digits: int = 0):
+        """Tulis teks di tepi setiap halaman. {n} = nomor, {total} = jumlah halaman.
+
+        position: t/b (atas/bawah) diikuti l/c/r (kiri/tengah/kanan).
+        """
+
         def run():
             for i, page in enumerate(self.doc):
-                label = template.replace("{n}", str(i + 1)).replace("{total}", str(len(self.doc)))
+                label = template.replace("{n}", str(start + i).zfill(digits))
+                label = label.replace("{total}", str(len(self.doc)))
                 width = pymupdf.get_text_length(label, "helv", size)
-                pos = pymupdf.Point((page.rect.width - width) / 2, page.rect.height - 24)
+                space = page.rect.width - width
+                x = {"l": 36, "c": space / 2, "r": space - 36}[position[1]]
+                y = 24 + size if position[0] == "t" else page.rect.height - 24
                 page.insert_text(
-                    pos * page.derotation_matrix, label, fontsize=size, rotate=page.rotation
+                    pymupdf.Point(x, y) * page.derotation_matrix, label, fontsize=size, rotate=page.rotation
                 )
 
         self.change(run)
@@ -468,6 +780,49 @@ class PdfDoc:
             page.get_pixmap(dpi=dpi).save(target)
             files.append(target)
         return files
+
+    def extract_images(self, folder: str, stem: str) -> list[str]:
+        """Simpan semua gambar yang ada di dalam dokumen."""
+        files, seen = [], set()
+        for page in self.doc:
+            for item in page.get_images(full=True):
+                if item[0] in seen:
+                    continue
+                seen.add(item[0])
+                image = self.doc.extract_image(item[0])
+                if not image:
+                    continue
+                target = os.path.join(folder, f"{stem}_gambar_{len(files) + 1:03d}.{image['ext']}")
+                if os.path.exists(target):
+                    raise FileExistsError(f"Berkas sudah ada: {target}")
+                Path(target).write_bytes(image["image"])
+                files.append(target)
+        return files
+
+    def export_excel(self, path: str):
+        """Tabel menjadi sel; halaman tanpa tabel ditulis satu baris per sel."""
+        from openpyxl import Workbook
+
+        book = Workbook()
+        book.remove(book.active)
+        filled = False
+        for i, page in enumerate(self.doc):
+            sheet = book.create_sheet(f"Halaman {i + 1}")
+            rows = []
+            for table in page.find_tables().tables:
+                columns = [c for c in zip(*table.extract()) if any(c)]  # buang kolom kosong
+                rows += [list(row) for row in zip(*columns)] + [[]]
+            if not rows:
+                rows = [[line] for line in page.get_text().splitlines() if line.strip()]
+            for r, row in enumerate(rows, 1):
+                for c, value in enumerate(row, 1):
+                    if value:
+                        cell = sheet.cell(r, c, value.replace("\xa0", " "))
+                        cell.data_type = "s"  # jangan ditafsirkan sebagai rumus
+                        filled = True
+        if not filled:
+            raise ValueError("Tidak ada teks di dokumen ini. Untuk hasil scan, jalankan OCR dulu.")
+        book.save(path)
 
     def export_pptx(self, path: str, dpi: int = 150):
         """Satu halaman menjadi satu slide berisi gambar halaman."""
@@ -500,29 +855,33 @@ class PdfDoc:
         finally:
             conv.close()
 
-    def ocr(self, tessdata: str, language: str = "ind+eng", progress=None):
-        """Tambah lapisan teks tak terlihat pada halaman hasil scan."""
+    def ocr(self, progress=None) -> int:
+        """Tambah lapisan teks tak terlihat pada halaman scan agar bisa dicari dan disalin."""
 
         def run():
+            done = 0
+            font = pymupdf.Font("helv")
             for i in range(len(self.doc)):
                 if progress:
                     progress(i, len(self.doc))
                 page = self.doc[i]
                 if page.get_text().strip():
                     continue
+                lines = self.ocr_lines(i)
                 rotation = page.rotation
+                back = page.derotation_matrix
                 page.set_rotation(0)
-                pix = page.get_pixmap(dpi=300)
-                data = pix.pdfocr_tobytes(language=language, tessdata=tessdata)
-                with pymupdf.open(stream=io.BytesIO(data), filetype="pdf") as layer:
-                    # ganti halaman dengan versi yang berisi gambar + teks OCR
-                    rect = page.rect
-                    new = self.doc.new_page(pno=i, width=rect.width, height=rect.height)
-                    new.show_pdf_page(new.rect, layer, 0)
-                    new.set_rotation(rotation)
-                self.doc.delete_page(i + 1)
+                for text, box in lines:
+                    size = box.width / max(font.text_length(text, 1), 0.01)
+                    origin = pymupdf.Point(box.x0, box.y1 - box.height * 0.1) * back
+                    writer = pymupdf.TextWriter(page.rect)
+                    writer.append(origin, text, font=font, fontsize=size)
+                    writer.write_text(page, morph=(origin, pymupdf.Matrix(rotation)), render_mode=3)
+                page.set_rotation(rotation)
+                done += bool(lines)
+            return done
 
-        self.change(run)
+        return self.change(run)
 
     def search(self, needle: str) -> list[tuple]:
         """Daftar (halaman, rect pada koordinat view)."""

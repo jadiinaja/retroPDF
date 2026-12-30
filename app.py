@@ -3,16 +3,21 @@
 import os
 import sys
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
 from PySide6.QtCore import QEventLoop, QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QImage, QKeySequence, QPainter, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
+    QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -25,10 +30,12 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QSplitter,
-    QToolBar,
+    QVBoxLayout,
+    QWidget,
 )
 
-from core import IMAGE_EXT, PdfDoc, parse_ranges
+from core import FONT_CHOICES, IMAGE_EXT, PdfDoc, TextRun, parse_ranges, plain_family, run_style, system_font
+from ribbon import Ribbon, icon
 
 PDF_FILTER = "PDF (*.pdf)"
 IMAGE_FILTER = "Gambar (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff)"
@@ -37,7 +44,7 @@ ANY_FILTER = "PDF dan gambar (*.pdf *.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff)
 # id, label, butuh seret kotak
 TOOLS = [
     ("view", "Lihat", False),
-    ("edit", "Edit teks", False),
+    ("edit", "Edit teks", True),
     ("text", "Tambah teks", False),
     ("highlight", "Stabilo", True),
     ("underline", "Garis bawah", True),
@@ -47,6 +54,8 @@ TOOLS = [
     ("redact", "Sensor", True),
     ("image", "Gambar/TTD", True),
     ("form", "Isi formulir", False),
+    ("crop", "Potong", True),
+    ("link", "Tautan", True),
 ]
 
 
@@ -56,13 +65,41 @@ def to_qpixmap(page, zoom: float) -> QPixmap:
     return QPixmap.fromImage(img.copy())
 
 
-def find_tessdata() -> str | None:
-    candidates = [
-        os.environ.get("TESSDATA_PREFIX"),
-        r"C:\Program Files\Tesseract-OCR\tessdata",
-        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Tesseract-OCR\tessdata"),
-    ]
-    return next((c for c in candidates if c and Path(c).is_dir()), None)
+def qt_font(family: str, style: int, pixels: float) -> QFont:
+    """Font Qt dari berkas yang sama dengan yang dipakai menulis ke PDF."""
+    path = str(system_font(family, style))
+    if path not in _qt_families:
+        names = QFontDatabase.applicationFontFamilies(QFontDatabase.addApplicationFont(path))
+        _qt_families[path] = names[0] if names else "Arial"
+    font = QFont(_qt_families[path])
+    font.setBold(bool(style & 16))
+    font.setItalic(bool(style & 2))
+    font.setPixelSize(max(4, round(pixels)))
+    return font
+
+
+_qt_families: dict = {}
+
+
+@dataclass
+class Target:
+    """Satu baris teks yang bisa diklik pada mode Edit teks."""
+
+    text: str
+    rect: pymupdf.Rect  # koordinat view
+    run: TextRun | None = None  # None berarti tulisan pada gambar scan
+
+
+class InlineEditor(QLineEdit):
+    done = Signal(bool)  # True = terapkan, False = batal
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.done.emit(True)
+        elif event.key() == Qt.Key.Key_Escape:
+            self.done.emit(False)
+        else:
+            super().keyPressEvent(event)
 
 
 class PageView(QLabel):
@@ -74,6 +111,10 @@ class PageView(QLabel):
         self.zoom = 1.0
         self.drag_mode = False
         self.start: QPoint | None = None
+        self.pan_area: QScrollArea | None = None  # terisi saat alat Hand aktif
+        self.targets: list[Target] = []
+        self.hover: Target | None = None
+        self.setMouseTracking(True)
         self.band = QRubberBand(QRubberBand.Shape.Rectangle, self)
         self.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
 
@@ -81,11 +122,42 @@ class PageView(QLabel):
         if event.button() != Qt.MouseButton.LeftButton or self.pixmap().isNull():
             return
         self.start = event.position().toPoint()
+        self.grab_at = event.globalPosition().toPoint()
         if self.drag_mode:
             self.band.setGeometry(QRect(self.start, QSize()))
             self.band.show()
 
+    def target_at(self, x: float, y: float) -> Target | None:
+        inside = [t for t in self.targets if t.rect.contains(pymupdf.Point(x, y))]
+        return min(inside, key=lambda t: abs(t.rect), default=None)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.targets:
+            return
+        painter = QPainter(self)
+        for target in self.targets:
+            r = target.rect * pymupdf.Matrix(self.zoom, self.zoom)
+            hovered = target is self.hover
+            painter.setPen(QPen(QColor(26, 115, 232, 255 if hovered else 90), 1))
+            painter.setBrush(QColor(26, 115, 232, 30) if hovered else Qt.BrushStyle.NoBrush)
+            painter.drawRect(int(r.x0) - 2, int(r.y0) - 1, int(r.width) + 4, int(r.height) + 2)
+        painter.end()
+
     def mouseMoveEvent(self, event):
+        if self.pan_area and self.start is not None:
+            now = event.globalPosition().toPoint()
+            step, self.grab_at = now - self.grab_at, now
+            across, down = self.pan_area.horizontalScrollBar(), self.pan_area.verticalScrollBar()
+            across.setValue(across.value() - step.x())
+            down.setValue(down.value() - step.y())
+            return
+        if self.targets and self.start is None:
+            p = event.position()
+            hover = self.target_at(p.x() / self.zoom, p.y() / self.zoom)
+            if hover is not self.hover:
+                self.hover = hover
+                self.update()
         if self.drag_mode and self.start is not None:
             self.band.setGeometry(QRect(self.start, event.position().toPoint()).normalized())
 
@@ -96,12 +168,32 @@ class PageView(QLabel):
         start, self.start = self.start, None
         self.band.hide()
         z = self.zoom
-        if not self.drag_mode:
-            self.clicked.emit(end.x() / z, end.y() / z)
-            return
         r = QRect(start, end).normalized()
-        if r.width() > 3 and r.height() > 3:
+        if self.drag_mode and r.width() > 3 and r.height() > 3:
             self.dragged.emit(r.left() / z, r.top() / z, r.right() / z, r.bottom() / z)
+        else:
+            self.clicked.emit(end.x() / z, end.y() / z)
+
+
+class PageScroll(QScrollArea):
+    """Ctrl+roda = zoom; roda di ujung halaman = pindah halaman."""
+
+    def __init__(self, window):
+        super().__init__()
+        self.owner = window
+
+    def wheelEvent(self, event):
+        delta, bar = event.angleDelta().y(), self.verticalScrollBar()
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.owner.set_zoom(self.owner.zoom * (1.1 if delta > 0 else 1 / 1.1))
+        elif delta < 0 and bar.value() == bar.maximum() and self.owner.page + 1 < len(self.owner.pdf):
+            self.owner.go_to(self.owner.page + 1)
+            bar.setValue(bar.minimum())
+        elif delta > 0 and bar.value() == bar.minimum() and self.owner.page > 0:
+            self.owner.go_to(self.owner.page - 1)
+            bar.setValue(bar.maximum())
+        else:
+            super().wheelEvent(event)
 
 
 class Thumbnails(QListWidget):
@@ -148,97 +240,189 @@ class MainWindow(QMainWindow):
         self.hits: list = []
         self.hit_index = 0
         self.needle = ""
+        self.editor: InlineEditor | None = None
+        self.edit_state: dict = {}
+        self.target_cache: dict = {}
         self.setAcceptDrops(True)
         self.resize(1200, 800)
 
         self.thumbs = Thumbnails()
+        self.thumbs.setStyleSheet("QListWidget { background: #dfe6eb }")
         self.thumbs.currentRowChanged.connect(self.go_to)
         self.thumbs.reordered.connect(lambda order: self.guard(lambda: self.pdf.reorder(order)))
         self.view = PageView()
         self.view.clicked.connect(self.on_click)
         self.view.dragged.connect(self.on_drag)
-        scroll = QScrollArea()
+        scroll = self.scroll = PageScroll(self)
         scroll.setWidget(self.view)
-        scroll.setWidgetResizable(True)
-        scroll.setStyleSheet("QScrollArea { background: #555 }")
+        scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        scroll.setStyleSheet("QScrollArea { background: #8796a3 } PageView { background: #8796a3; color: white }")
         split = QSplitter()
         split.addWidget(self.thumbs)
         split.addWidget(scroll)
         split.setSizes([180, 1000])
-        self.setCentralWidget(split)
 
         self.build_actions()
+        center = QWidget()
+        column = QVBoxLayout(center)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.ribbon)
+        column.addWidget(self.format_bar)
+        column.addWidget(split, 1)
+        self.setCentralWidget(center)
         self.refresh()
 
     # ---------- menu ----------
-    def action(self, menu, label, slot, shortcut=None, bar=None):
-        act = QAction(label, self)
+    def make(self, icon_name, label, slot, shortcut=None, tip="", lines=None) -> QAction:
+        act = QAction(icon(icon_name), label, self)
+        act.setIconText(lines or label)
+        act.setData(icon_name)
         if shortcut:
             act.setShortcut(QKeySequence(shortcut))
+        act.setToolTip((tip or label) + (f" ({shortcut})" if shortcut else ""))
         act.triggered.connect(lambda _=False: slot())
-        menu.addAction(act)
-        if bar is not None:
-            bar.addAction(act)
+        self.addAction(act)
+        return act
+
+    def make_tool(self, key, icon_name, label, tip, lines=None) -> QAction:
+        act = self.make(icon_name, label, lambda: self.set_tool(key), tip=tip, lines=lines)
+        act.setCheckable(True)
+        self.tool_group.addAction(act)
+        self.tool_acts[key] = act
         return act
 
     def build_actions(self):
-        main = QToolBar("Utama")
-        self.addToolBar(main)
-        m = self.menuBar().addMenu("&Berkas")
-        self.action(m, "Buka...", self.open_dialog, "Ctrl+O", main)
-        self.action(m, "Simpan", self.save, "Ctrl+S", main)
-        self.action(m, "Simpan sebagai...", self.save_as, "Ctrl+Shift+S")
-        self.action(m, "Kompres dan simpan salinan...", self.compress)
-        self.action(m, "Ekspor ke Word...", self.export_word)
-        self.action(m, "Ekspor ke PowerPoint...", self.export_pptx)
-        self.action(m, "Ekspor ke gambar...", self.export_images)
-        self.action(m, "Ekspor teks...", self.export_text)
-        self.action(m, "Cetak...", self.print_doc, "Ctrl+P")
+        mk, tool = self.make, self.make_tool
+        self.tool_group = QActionGroup(self)
+        self.tool_acts = {}
 
-        m = self.menuBar().addMenu("&Edit")
-        self.action(m, "Urungkan", lambda: self.guard(self.pdf.undo), "Ctrl+Z", main)
-        self.action(m, "Ulangi", lambda: self.guard(self.pdf.redo), "Ctrl+Y", main)
-        self.action(m, "Cari...", self.find, "Ctrl+F")
-        self.action(m, "Cari berikutnya", self.find_next, "F3")
+        open_ = mk("open", "Open", self.open_dialog, "Ctrl+O", "Buka berkas")
+        save = mk("save", "Save", self.save, "Ctrl+S", "Simpan")
+        save_as = mk("save", "Save As...", self.save_as, "Ctrl+Shift+S", "Simpan sebagai")
+        print_ = mk("print", "Print", self.print_doc, "Ctrl+P", "Cetak")
+        undo = mk("undo", "Undo", lambda: self.guard(self.pdf.undo), "Ctrl+Z", "Urungkan")
+        redo = mk("redo", "Redo", lambda: self.guard(self.pdf.redo), "Ctrl+Y", "Ulangi")
+        find = mk("find", "Find", self.find, "Ctrl+F", "Cari teks; F3 untuk berikutnya")
+        mk("find", "Find Next", self.find_next, "F3")
+        mk("find", "Previous Page", lambda: self.go_to(self.page - 1), "PgUp")
+        mk("find", "Next Page", lambda: self.go_to(self.page + 1), "PgDown")
+        zoom_in = mk("zoom_in", "Zoom In", lambda: self.set_zoom(self.zoom * 1.2), "Ctrl+=", "Perbesar")
+        zoom_out = mk("zoom_out", "Zoom Out", lambda: self.set_zoom(self.zoom / 1.2), "Ctrl+-", "Perkecil")
+        zoom_fit = mk("compress", "Fit Width", self.fit_width, "Ctrl+0", "Pas selebar jendela")
 
-        main.addSeparator()
-        m = self.menuBar().addMenu("&Halaman")
-        self.action(m, "Gabung (append) PDF/gambar...", self.append, "Ctrl+M", main)
-        self.action(m, "Sisipkan berkas sebelum halaman ini...", self.insert_before)
-        self.action(m, "Sisipkan halaman kosong", self.blank)
-        self.action(m, "Hapus halaman terpilih", self.delete, "Del", main)
-        self.action(m, "Putar kanan", lambda: self.rotate(90), "Ctrl+R", main)
-        self.action(m, "Putar kiri", lambda: self.rotate(-90), "Ctrl+L")
-        self.action(m, "Ekstrak halaman...", self.extract)
-        self.action(m, "Pisah dokumen...", self.split)
+        hand = tool("view", "hand", "Hand", "Geser halaman")
+        edit = tool("edit", "edit", "Edit", "Klik tulisan lalu ketik langsung di halaman")
+        text = tool("text", "text", "Type Text", "Tambah teks baru", "Type\nText")
+        sign = tool("image", "sign", "Sign / Image", "Seret kotak untuk tanda tangan atau gambar", "Sign /\nImage")
+        highlight = tool("highlight", "highlight", "Highlight", "Stabilo teks")
+        underline = tool("underline", "underline", "Underline", "Garis bawah")
+        strike = tool("strikeout", "strikeout", "Strikeout", "Coret teks")
+        note = tool("note", "note", "Add Note", "Tambah catatan", "Add\nNote")
+        box = tool("box", "box", "Rectangle", "Gambar kotak")
+        redact = tool("redact", "redact", "Redact", "Hapus permanen isi di dalam kotak")
+        form = tool("form", "form", "Fill Form", "Klik kolom formulir untuk mengisi", "Fill\nForm")
+        crop = tool("crop", "crop", "Crop", "Seret area yang dipertahankan")
+        link = tool("link", "link", "Link", "Seret kotak untuk membuat tautan")
+        hand.setChecked(True)
 
-        m = self.menuBar().addMenu("&Dokumen")
-        self.action(m, "Watermark...", self.watermark)
-        self.action(m, "Nomor halaman", lambda: self.guard(self.pdf.page_numbers))
-        self.action(m, "Password...", self.password)
-        self.action(m, "OCR (kenali teks hasil scan)", self.ocr)
+        combine = mk("combine", "Combine", self.append, "Ctrl+M", "Gabung PDF/gambar di akhir dokumen")
+        ins_file = mk("insert", "From File...", self.insert_before, tip="Sisipkan sebelum halaman ini")
+        ins_blank = mk("insert", "Blank Page", self.blank, tip="Halaman kosong")
+        insert = ("insert", "Insert", [ins_file, ins_blank])
+        right = mk("rotate", "Rotate Right", lambda: self.rotate(90), "Ctrl+R")
+        left = mk("rotate", "Rotate Left", lambda: self.rotate(-90), "Ctrl+L")
+        rotate = ("rotate", "Rotate", [right, left])
+        delete = mk("delete", "Delete", self.delete, "Del", "Hapus halaman terpilih")
+        extract = mk("extract", "Extract", self.extract, tip="Ambil halaman menjadi berkas baru")
+        replace = mk("replace", "Replace", self.replace_page, tip="Ganti halaman ini dengan berkas lain")
+        split = mk("split", "Split", self.split, tip="Pisah dokumen")
+        header = mk("header", "Header && Footer", self.header_footer, tip="Teks tepi atas/bawah", lines="Header &&\nFooter")
+        watermark = mk("watermark", "Watermark", self.watermark)
+        number = mk("number", "Page Number", self.page_numbers, tip="Nomor halaman", lines="Page\nNumber")
+        bates = mk("bates", "Bates Number", self.bates, tip="Nomor urut berawalan", lines="Bates\nNumber")
 
-        main.addSeparator()
+        word = mk("word", "To Word", self.export_word, lines="To\nWord")
+        excel = mk("excel", "To Excel", self.export_excel, lines="To\nExcel")
+        ppt = mk("powerpoint", "To PowerPoint", self.export_pptx, lines="To\nPowerPoint")
+        image = mk("image", "To Image", self.export_images, lines="To\nImage")
+        plain = mk("plain", "To Plain Text", self.export_text)
+        images = mk("extract", "Extract Images", self.extract_images)
+        ocr = mk("scan", "OCR", self.ocr, tip="Kenali teks pada hasil scan")
+        compress = mk("compress", "Optimize", self.compress, tip="Simpan salinan yang lebih kecil")
+        password = mk("lock", "Password", self.password)
+        about = mk("info", "About", self.about, tip="Tentang retroPDF")
+
+        zoom = ("zoom_in", "Zoom", [zoom_in, zoom_out, zoom_fit])
+        self.ribbon = Ribbon(
+            [open_, save, save_as, compress, None, combine, None, print_],
+            [open_, save, print_, undo, redo],
+            [hand, edit, zoom],
+            [
+                ("Home", [
+                    ("Tools", [text, sign], []),
+                    ("Create", [combine], []),
+                    ("Convert", [word, excel], []),
+                    ("Review", [highlight], []),
+                    ("Page Layout", [insert], [rotate, delete, extract]),
+                    ("Document", [find, ocr], []),
+                ]),
+                ("Convert", [
+                    ("Formats", [word, excel, ppt, image], [plain, images]),
+                    ("Document", [ocr, compress], []),
+                ]),
+                ("Review", [("Markup", [highlight, note], [underline, strike, box])]),
+                ("Page Layout", [
+                    ("Pages", [insert, rotate, delete, crop], [extract, replace, split]),
+                    ("Page Marks", [header, watermark, number, bates], []),
+                    ("Navigation", [link], []),
+                ]),
+                ("Forms", [("Fill", [form], [])]),
+                ("Erase", [("Erase", [redact], [])]),
+                ("Protect", [("Security", [password, redact], [])]),
+                ("Help", [("Help", [about], [])]),
+            ],
+        )
+
+        self.format_bar = QWidget()
+        row = QHBoxLayout(self.format_bar)
+        row.setContentsMargins(12, 4, 12, 4)
+        self.font_box = QComboBox()
+        self.font_box.setMinimumWidth(160)
+        self.size_box = QDoubleSpinBox()
+        self.size_box.setRange(3, 200)
+        self.size_box.setSingleStep(0.5)
+        self.bold_act = QCheckBox("Bold")
+        self.italic_act = QCheckBox("Italic")
+        for widget in (QLabel("Font"), self.font_box, self.size_box, self.bold_act, self.italic_act):
+            row.addWidget(widget)
+        row.addStretch()
+        self.font_box.currentTextChanged.connect(self.restyle)
+        self.size_box.valueChanged.connect(self.restyle)
+        self.bold_act.toggled.connect(self.restyle)
+        self.italic_act.toggled.connect(self.restyle)
+        self.format_bar.setEnabled(False)
+        self.format_bar.hide()
+
         self.page_box = QSpinBox()
         self.page_box.setPrefix("Hal. ")
         self.page_box.valueChanged.connect(lambda v: self.go_to(v - 1))
-        main.addWidget(self.page_box)
-        m = self.menuBar().addMenu("&Tampilan")
-        self.action(m, "Perbesar", lambda: self.set_zoom(self.zoom * 1.2), "Ctrl+=", main)
-        self.action(m, "Perkecil", lambda: self.set_zoom(self.zoom / 1.2), "Ctrl+-", main)
-        self.action(m, "Halaman sebelumnya", lambda: self.go_to(self.page - 1), "PgUp")
-        self.action(m, "Halaman berikutnya", lambda: self.go_to(self.page + 1), "PgDown")
+        self.zoom_label = QLabel()
+        self.statusBar().addPermanentWidget(self.page_box)
+        self.statusBar().addPermanentWidget(self.zoom_label)
 
-        self.addToolBarBreak()
-        bar = QToolBar("Alat")
-        self.addToolBar(bar)
-        group = QActionGroup(self)
-        for key, label, _ in TOOLS:
-            act = QAction(label, self, checkable=True)
-            act.setChecked(key == "view")
-            act.triggered.connect(lambda _=False, k=key: self.set_tool(k))
-            group.addAction(act)
-            bar.addAction(act)
+    def fit_width(self):
+        if len(self.pdf):
+            self.set_zoom((self.scroll.viewport().width() - 4) / self.pdf.doc[self.page].rect.width)
+
+    def about(self):
+        QMessageBox.about(
+            self,
+            "retroPDF",
+            "<b>retroPDF</b><br>Editor PDF gratis, berlisensi AGPL-3.0.<br>"
+            "Kode sumber: https://github.com/jadiinaja/retroPDF<br><br>"
+            "Aplikasi independen, tidak berafiliasi dengan Nitro Software.",
+        )
 
     # ---------- umum ----------
     def error(self, message: str):
@@ -246,6 +430,7 @@ class MainWindow(QMainWindow):
 
     def guard(self, func) -> bool:
         """Jalankan operasi, tampilkan galat, lalu gambar ulang."""
+        self.finish_edit()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         failure = None
         try:
@@ -271,6 +456,7 @@ class MainWindow(QMainWindow):
         return rows or [self.page]
 
     def refresh(self):
+        self.target_cache.clear()
         n = len(self.pdf)
         self.page = max(0, min(self.page, n - 1))
         self.thumbs.blockSignals(True)
@@ -297,6 +483,7 @@ class MainWindow(QMainWindow):
         if not len(self.pdf):
             self.view.setPixmap(QPixmap())
             self.view.setText("Seret berkas PDF ke sini, atau tekan Ctrl+O")
+            self.view.adjustSize()
             return
         pixmap = to_qpixmap(self.pdf.doc[self.page], self.zoom)
         if self.hits and self.hits[self.hit_index][0] == self.page:
@@ -305,11 +492,17 @@ class MainWindow(QMainWindow):
             painter.fillRect(int(r.x0), int(r.y0), int(r.width), int(r.height), QColor(255, 140, 0, 110))
             painter.end()
         self.view.zoom = self.zoom
+        self.zoom_label.setText(f"{self.zoom * 72 / 96:.0%}")
         self.view.setPixmap(pixmap)
+        self.view.adjustSize()
+        self.view.hover = None
+        self.view.targets = self.targets() if self.tool == "edit" else []
+        self.view.update()
 
     def go_to(self, page: int):
         if not 0 <= page < len(self.pdf):
             return
+        self.finish_edit()
         self.page = page
         if self.thumbs.currentRow() != page:
             self.thumbs.setCurrentRow(page)
@@ -319,20 +512,27 @@ class MainWindow(QMainWindow):
         self.render()
 
     def set_zoom(self, zoom: float):
+        self.finish_edit()
         self.zoom = max(0.3, min(zoom, 5.0))
         self.render()
 
     def set_tool(self, key: str):
+        self.finish_edit()
         self.tool = key
         self.view.drag_mode = next(t[2] for t in TOOLS if t[0] == key)
-        self.view.setCursor(Qt.CursorShape.ArrowCursor if key == "view" else Qt.CursorShape.CrossCursor)
+        self.view.pan_area = self.scroll if key == "view" else None
+        cursors = {"view": Qt.CursorShape.OpenHandCursor, "edit": Qt.CursorShape.IBeamCursor}
+        self.view.setCursor(cursors.get(key, Qt.CursorShape.CrossCursor))
+        self.tool_acts[key].setChecked(True)
+        self.format_bar.setVisible(key == "edit")
         hints = {
-            "edit": "Klik teks yang ingin diubah",
+            "edit": "Klik tulisan lalu ketik langsung. Enter = terapkan, Esc = batal",
             "text": "Klik posisi teks baru",
             "redact": "Seret kotak: isinya dihapus permanen",
             "image": "Seret kotak tempat gambar atau tanda tangan",
         }
         self.statusBar().showMessage(hints.get(key, ""))
+        self.render()
 
     # ---------- alat ----------
     def on_click(self, x: float, y: float):
@@ -340,17 +540,14 @@ class MainWindow(QMainWindow):
             return
         point, page = (x, y), self.page
         if self.tool == "edit":
-            run = self.pdf.text_run_at(page, point)
-            if not run:
+            self.finish_edit()
+            target = self.view.target_at(x, y)
+            if target:
+                self.start_edit(target)
+            else:
                 self.statusBar().showMessage(
-                    "Tidak ada teks mendatar di sini. Untuk hasil scan, jalankan OCR dulu.", 5000
+                    "Tidak ada tulisan yang dikenali di sini. Seret kotak di sekeliling tulisannya.", 6000
                 )
-                return
-            text, ok = QInputDialog.getText(
-                self, "Edit teks", "Teks:", QLineEdit.EchoMode.Normal, run.text
-            )
-            if ok and text != run.text:
-                self.guard(lambda: self.pdf.replace_text(run, text))
         elif self.tool == "text":
             text, ok = QInputDialog.getMultiLineText(self, "Tambah teks", "Teks:")
             if ok and text:
@@ -363,6 +560,120 @@ class MainWindow(QMainWindow):
                 self.guard(lambda: self.pdf.add_note(page, point, text))
         elif self.tool == "form":
             self.fill_field(page, point)
+
+    # ---------- edit langsung di halaman ----------
+    def targets(self) -> list[Target]:
+        """Baris teks pada halaman ini; halaman scan dikenali dengan OCR Windows."""
+        page = self.page
+        if page in self.target_cache:
+            return self.target_cache[page]
+        rotation = self.pdf.doc[page].rotation_matrix
+        found = [
+            Target(run.text, pymupdf.Rect(run.bbox) * rotation, run) for run in self.pdf.text_runs(page)
+        ]
+        if not found or self.pdf.is_scan(page):
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                typed = [t.rect for t in found]
+                for text, box in self.pdf.ocr_lines(page):
+                    if not any(abs(box & r) > 0.3 * abs(box) for r in typed if box.intersects(r)):
+                        found.append(Target(text, box))
+            except Exception as exc:
+                self.statusBar().showMessage(f"OCR gagal: {exc}. Seret kotak di sekeliling tulisan.", 8000)
+            finally:
+                QApplication.restoreOverrideCursor()
+        self.target_cache[page] = found
+        return found
+
+    def start_edit(self, target: Target):
+        run, area = target.run, None
+        if run:
+            family, style, size = None, run_style(run), run.size
+            origin = pymupdf.Point(run.origin) * self.pdf.doc[self.page].rotation_matrix
+            left, baseline = origin.x, origin.y
+            color, paper = QColor(run.color), QColor("white")
+        else:
+            area = self.pdf.scan_area(self.page, target.rect + (-1, -1, 1, 1))
+            if not area:
+                self.statusBar().showMessage("Tidak ada tulisan di dalam kotak itu.", 4000)
+                return
+            family, style, size = self.pdf.match_font(self.page, area, target.text)
+            left, baseline = area.ink[0], area.baseline
+            color, paper = QColor.fromRgbF(*area.color), QColor.fromRgbF(*area.background)
+        self.edit_state = {
+            "page": self.page, "target": target, "area": area, "left": left, "baseline": baseline,
+            "width": target.rect.width,
+        }
+        for widget in (self.font_box, self.size_box, self.bold_act, self.italic_act):
+            widget.blockSignals(True)
+        self.font_box.clear()
+        self.font_box.addItems((["Font asli"] if run else []) + FONT_CHOICES)
+        self.font_box.setCurrentText(family or "Font asli")
+        self.size_box.setValue(size)
+        self.bold_act.setChecked(bool(style & 16))
+        self.italic_act.setChecked(bool(style & 2))
+        for widget in (self.font_box, self.size_box, self.bold_act, self.italic_act):
+            widget.blockSignals(False)
+        self.format_bar.setEnabled(True)
+        self.edit_state["initial"] = self.edit_format()
+
+        self.editor = InlineEditor(target.text, self.view)
+        self.editor.setFrame(False)
+        self.editor.setStyleSheet(
+            f"color: {color.name()}; background: {paper.name()}; border: 1px solid #1a73e8; padding: 0"
+        )
+        self.editor.textChanged.connect(self.restyle)
+        self.editor.done.connect(self.finish_edit)
+        self.restyle()
+        self.editor.show()
+        self.editor.setFocus()
+
+    def edit_format(self) -> tuple:
+        family = self.font_box.currentText()
+        style = (16 if self.bold_act.isChecked() else 0) | (2 if self.italic_act.isChecked() else 0)
+        return (None if family == "Font asli" else family), style, self.size_box.value()
+
+    def restyle(self, *_):
+        """Samakan huruf, letak, dan lebar kotak isian dengan hasil akhirnya."""
+        if not self.editor:
+            return
+        family, style, size = self.edit_format()
+        state = self.edit_state
+        if family is None:
+            family = plain_family(state["target"].run.font)
+        font = qt_font(family, style, size * self.zoom)
+        self.editor.setFont(font)
+        metrics = QFontMetrics(font)
+        width = max(metrics.horizontalAdvance(self.editor.text()) + 16, int(state["width"] * self.zoom) + 8)
+        self.editor.setGeometry(
+            int(state["left"] * self.zoom) - 3,
+            int(state["baseline"] * self.zoom) - metrics.ascent() - 1,
+            width,
+            metrics.height() + 2,
+        )
+
+    def finish_edit(self, apply: bool = True):
+        """Tutup kotak isian; terapkan bila ada yang berubah."""
+        if not self.editor:
+            return
+        editor, state = self.editor, self.edit_state
+        self.editor = None
+        text, chosen = editor.text(), self.edit_format()
+        editor.hide()
+        editor.deleteLater()
+        self.format_bar.setEnabled(False)
+        target, area = state["target"], state["area"]
+        if not apply or (text == target.text and chosen == state["initial"]):
+            return
+        if not text and not target.text:
+            return  # kotak hasil seretan yang dibiarkan kosong
+        family, style, size = chosen
+        if target.run:
+            if size == state["initial"][2]:
+                size = None
+            self.guard(lambda: self.pdf.replace_text(target.run, text, family, style, size))
+        else:
+            self.guard(lambda: self.pdf.replace_scan(state["page"], area, text, family, style, size))
 
     def fill_field(self, page, point):
         field = self.pdf.widget_at(page, point)
@@ -389,13 +700,23 @@ class MainWindow(QMainWindow):
         if not len(self.pdf):
             return
         rect, page = (x0, y0, x1, y1), self.page
-        if self.tool in ("highlight", "underline", "strikeout"):
+        if self.tool == "edit":
+            self.finish_edit()
+            self.start_edit(Target("", pymupdf.Rect(rect)))
+        elif self.tool in ("highlight", "underline", "strikeout"):
             found = []
             self.guard(lambda: found.append(self.pdf.markup(page, rect, self.tool)))
             if found == [False]:
                 self.statusBar().showMessage("Tidak ada teks di area itu.", 4000)
         elif self.tool == "box":
             self.guard(lambda: self.pdf.add_box(page, rect))
+        elif self.tool == "crop":
+            pages = self.selected()
+            self.guard(lambda: self.pdf.crop(page, rect, pages))
+        elif self.tool == "link":
+            url, ok = QInputDialog.getText(self, "Tautan", "Alamat web:")
+            if ok and url.strip():
+                self.guard(lambda: self.pdf.add_link(page, rect, url.strip()))
         elif self.tool == "redact":
             answer = QMessageBox.question(
                 self, "Sensor", "Hapus permanen isi di dalam kotak ini setelah disimpan?"
@@ -415,6 +736,7 @@ class MainWindow(QMainWindow):
         return text if ok else None
 
     def confirm_discard(self) -> bool:
+        self.finish_edit()
         if not (self.pdf.dirty and len(self.pdf)):
             return True
         buttons = QMessageBox.StandardButton
@@ -487,6 +809,21 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Ekspor ke Word", "", "Word (*.docx)")
         if path and self.guard(lambda: self.pdf.export_word(path)):
             self.statusBar().showMessage("Ekspor Word selesai", 8000)
+
+    def export_excel(self):
+        if not self.need_doc():
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Ekspor ke Excel", "", "Excel (*.xlsx)")
+        if path and self.guard(lambda: self.pdf.export_excel(path)):
+            self.statusBar().showMessage("Ekspor Excel selesai", 8000)
+
+    def extract_images(self):
+        if not self.need_doc():
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Folder tujuan")
+        files = []
+        if folder and self.guard(lambda: files.extend(self.pdf.extract_images(folder, self.stem()))):
+            self.statusBar().showMessage(f"{len(files)} gambar disimpan", 8000)
 
     def export_pptx(self):
         if not self.need_doc():
@@ -582,6 +919,13 @@ class MainWindow(QMainWindow):
         if path:
             self.guard(lambda: self.pdf.extract(parse_ranges(spec, len(self.pdf)), path))
 
+    def replace_page(self):
+        if not self.need_doc():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Pilih pengganti halaman ini", "", ANY_FILTER)
+        if path:
+            self.guard(lambda: self.pdf.replace_page(self.page, path, self.ask_password))
+
     def split(self):
         if not self.need_doc():
             return
@@ -600,6 +944,35 @@ class MainWindow(QMainWindow):
         if ok and text:
             self.guard(lambda: self.pdf.watermark(text))
 
+    def page_numbers(self):
+        if self.need_doc():
+            self.guard(lambda: self.pdf.stamp("{n} / {total}"))
+
+    def header_footer(self):
+        if not self.need_doc():
+            return
+        places = {
+            "Atas tengah": "tc", "Atas kiri": "tl", "Atas kanan": "tr",
+            "Bawah tengah": "bc", "Bawah kiri": "bl", "Bawah kanan": "br",
+        }
+        place, ok = QInputDialog.getItem(self, "Header & Footer", "Letak:", list(places), 0, False)
+        if not ok:
+            return
+        text, ok = QInputDialog.getText(self, "Header & Footer", "Teks ({n} = nomor, {total} = jumlah):")
+        if ok and text:
+            self.guard(lambda: self.pdf.stamp(text, places[place]))
+
+    def bates(self):
+        if not self.need_doc():
+            return
+        prefix, ok = QInputDialog.getText(self, "Bates Number", "Awalan (boleh kosong):")
+        if not ok:
+            return
+        start, ok = QInputDialog.getInt(self, "Bates Number", "Mulai dari nomor:", 1, 0, 99999999)
+        if ok:
+            template = prefix + "{n}"
+            self.guard(lambda: self.pdf.stamp(template, "br", start=start, digits=6))
+
     def password(self):
         if not self.need_doc():
             return
@@ -613,20 +986,13 @@ class MainWindow(QMainWindow):
     def ocr(self):
         if not self.need_doc():
             return
-        tessdata = find_tessdata()
-        if not tessdata:
-            self.error("OCR memerlukan Tesseract (gratis). Pasang Tesseract-OCR beserta data bahasa Indonesia.")
-            return
-        langs = [l for l in ("ind", "eng") if (Path(tessdata) / f"{l}.traineddata").exists()]
-        if not langs:
-            self.error(f"Data bahasa tidak ditemukan di {tessdata}")
-            return
-
         def progress(i, total):
             self.statusBar().showMessage(f"OCR halaman {i + 1} dari {total}...")
             QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
 
-        self.guard(lambda: self.pdf.ocr(tessdata, "+".join(langs), progress))
+        done = []
+        if self.guard(lambda: done.append(self.pdf.ocr(progress))):
+            self.statusBar().showMessage(f"OCR selesai: {done[0]} halaman dikenali", 8000)
 
     def find(self):
         if not self.need_doc():
@@ -683,6 +1049,14 @@ def selftest(folder: str) -> int:
     pdf.save(os.path.join(folder, "uji.pdf"), compress=True)
     pdf.export_word(os.path.join(folder, "uji.docx"))
     pdf.export_pptx(os.path.join(folder, "uji.pptx"))
+    pdf.export_excel(os.path.join(folder, "uji.xlsx"))
+    scan = PdfDoc()
+    scan.insert_blank(0)
+    image = os.path.join(folder, "uji.png")
+    pdf.doc[0].get_pixmap(dpi=200).save(image)
+    scan.add_image(0, tuple(scan.doc[0].rect), image)
+    if not any("berhasil" in text for text, _ in scan.ocr_lines(0)):
+        raise RuntimeError("OCR tidak mengenali teks uji")
     window = MainWindow()
     window.pdf = pdf
     window.refresh()
@@ -691,6 +1065,8 @@ def selftest(folder: str) -> int:
 
 def main():
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.styleHints().setColorScheme(Qt.ColorScheme.Light)
     if sys.argv[1:2] == ["--selftest"]:
         try:
             sys.exit(selftest(sys.argv[2]))

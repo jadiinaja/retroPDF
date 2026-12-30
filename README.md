@@ -4,11 +4,11 @@ Aplikasi desktop gratis untuk melihat, menggabungkan, dan mengedit PDF di Window
 
 ## Fitur
 
-- **Halaman:** gabung (append) PDF dan gambar, sisipkan, susun ulang dengan diseret, hapus, putar, ekstrak, pisah.
-- **Edit:** ubah teks per baris, tambah teks, stabilo, garis bawah, coret, catatan, kotak, gambar tanda tangan, sensor permanen.
-- **Dokumen:** isi formulir, watermark, nomor halaman, password, kompres, cari, cetak.
-- **Ekspor:** Word, PowerPoint (satu halaman menjadi satu slide gambar), PNG, teks.
-- **OCR:** memerlukan [Tesseract](https://github.com/tesseract-ocr/tesseract) yang dipasang terpisah.
+- **Halaman:** gabung (append) PDF dan gambar, sisipkan, susun ulang dengan diseret, hapus, putar, potong, ganti, ekstrak, pisah.
+- **Edit:** klik tulisan lalu ketik langsung di halaman (termasuk halaman hasil scan), tambah teks, stabilo, garis bawah, coret, catatan, kotak, gambar tanda tangan, sensor permanen.
+- **Dokumen:** isi formulir, watermark, header/footer, nomor halaman, Bates number, tautan, password, kompres, cari, cetak.
+- **Ekspor:** Word, Excel, PowerPoint (satu halaman menjadi satu slide gambar), PNG, teks, dan gambar di dalam dokumen.
+- **OCR:** memakai OCR bawaan Windows, tanpa pemasangan tambahan.
 
 ## Menjalankan dari kode sumber
 
@@ -35,7 +35,7 @@ python test_core.py
 
 ## Keterbatasan
 
-- Edit teks tidak menyusun ulang paragraf, dan jenis huruf bisa sedikit berbeda.
+- Edit teks dilakukan per baris dan tidak menyusun ulang paragraf, dan jenis huruf bisa sedikit berbeda.
 - Belum ada tanda tangan digital bersertifikat, perbandingan PDF, PDF/A, dan pembuatan PDF dari dokumen Office.
 
 ## Lisensi

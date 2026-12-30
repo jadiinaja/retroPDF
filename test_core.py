@@ -93,7 +93,7 @@ class CoreTest(unittest.TestCase):
         self.pdf.add_box(0, (100, 360, 200, 400))
         self.pdf.add_image(0, (300, 300, 400, 400), str(image))
         self.pdf.watermark("RAHASIA")
-        self.pdf.page_numbers()
+        self.pdf.stamp("{n} / {total}")
         out = self.pdf.doc[0].get_text().replace("\xa0", " ")
         for expected in ("teks baru", "RAHASIA", "1 / 2"):
             self.assertIn(expected, out)
@@ -124,6 +124,113 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(len(self.pdf.export_images(str(self.dir), "img")), 2)
         self.pdf.export_word(str(self.dir / "a.docx"))
         self.assertGreater((self.dir / "a.docx").stat().st_size, 1000)
+
+    def test_replace_scan(self):
+        for rotation in (0, 90, 180, 270):
+            # halaman "scan": teks dijadikan gambar, ditempel tegak di halaman berotasi
+            with pymupdf.open() as src:
+                page = src.new_page(width=400, height=300)
+                page.insert_text((60, 100), "NOMOR LAMA 123", fontsize=14)
+                page.draw_line((40, 120), (360, 120))
+                pix = page.get_pixmap(dpi=200)
+            path = self.dir / f"scan{rotation}.pdf"
+            with pymupdf.open() as doc:
+                size = (300, 400) if rotation in (90, 270) else (400, 300)
+                page = doc.new_page(width=size[0], height=size[1])
+                page.set_rotation(rotation)
+                page.insert_image(page.rect * page.derotation_matrix, pixmap=pix, rotate=rotation)
+                doc.save(path)
+            self.pdf.open(str(path))
+            self.assertTrue(self.pdf.is_scan(0))
+            area = self.pdf.scan_area(0, (50, 80, 300, 126))
+            self.assertAlmostEqual(area.ink[0], 61, delta=2)
+            self.assertAlmostEqual(area.baseline, 100, delta=1.5)
+            self.assertAlmostEqual(area.size, 14, delta=1.5)
+            self.pdf.replace_scan(0, area, "BARU 9", "Arial", 0, area.size)
+            after = self.pdf.scan_area(0, (50, 80, 300, 126))
+            self.assertAlmostEqual(after.ink[0], 61, delta=2)
+            self.assertAlmostEqual(after.baseline, 100, delta=1.5)
+            self.assertLess(after.ink[2], area.ink[2] - 30)  # sisa tulisan lama hilang
+            self.assertIn("BARU", self.pdf.doc[0].get_text())
+
+    def test_edit_upright_text_on_rotated_page(self):
+        # lembar landscape: tulisan tegak di layar tetapi berputar di dalam berkas
+        path = str(self.dir / "landscape.pdf")
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            page.set_rotation(90)
+            page.insert_text(pymupdf.Point(100, 200) * page.derotation_matrix, "Judul Lama", fontsize=16, rotate=90)
+            doc.save(path)
+        self.pdf.open(path)
+        run = self.pdf.text_run_at(0, (120, 195))
+        self.pdf.replace_text(run, "Judul Baru")
+        new = self.pdf.text_run_at(0, (120, 195))
+        self.assertEqual(new.text, "Judul Baru")
+        self.assertEqual(new.angle, run.angle)
+        self.assertAlmostEqual(new.origin[0], run.origin[0], delta=0.5)
+
+    def test_change_style(self):
+        run = self.pdf.text_runs(0)[0]
+        self.pdf.replace_text(run, "Tebal", "Times New Roman", 16, 20)
+        new = next(r for r in self.pdf.text_runs(0) if r.text == "Tebal")
+        self.assertIn("Bold", new.font)
+        self.assertAlmostEqual(new.size, 20, delta=0.1)
+
+    def test_match_font_and_ocr(self):
+        from core import load_font, system_font
+
+        for name, style in (("Arial", 0), ("Arial", 16), ("Times New Roman", 0), ("Calibri", 2)):
+            text = "Peraturan Presiden Nomor 86"
+            with pymupdf.open() as src:
+                page = src.new_page(width=400, height=120)
+                writer = pymupdf.TextWriter(page.rect)
+                writer.append((30, 60), text, font=load_font(system_font(name, style)), fontsize=12)
+                writer.write_text(page)
+                pix = page.get_pixmap(dpi=200)
+            self.pdf = PdfDoc()
+            page = self.pdf.doc.new_page(width=400, height=120)
+            page.insert_image(page.rect, pixmap=pix)
+            found, box = self.pdf.ocr_lines(0)[0]
+            self.assertEqual(found, text)
+            area = self.pdf.scan_area(0, tuple(box + (-1, -1, 1, 1)))
+            family, got, size = self.pdf.match_font(0, area, found)
+            self.assertEqual((family, got), (name, style))
+            self.assertAlmostEqual(size, 12, delta=0.5)
+        self.assertEqual(self.pdf.ocr(), 1)
+        self.assertTrue(self.pdf.search("Presiden"))
+        self.assertEqual(self.pdf.text_runs(0), [])  # lapisan OCR tidak dianggap teks biasa
+
+    def test_page_layout_tools(self):
+        self.pdf.stamp("BPS-{n}", "br", start=7, digits=6)
+        self.assertIn("BPS-000008", self.pdf.doc[1].get_text())
+        self.pdf.replace_page(0, str(self.dir / "b.pdf"))
+        self.assertEqual([t[:2] for t in texts(self.pdf)], ["B1", "A2"])
+        self.pdf.add_link(0, (72, 80, 200, 110), "bps.go.id")
+        self.assertEqual(self.pdf.doc[0].get_links()[0]["uri"], "https://bps.go.id")
+        self.pdf.rotate([0], 90)
+        self.pdf.crop(0, (100, 50, 400, 350), [0])
+        self.assertAlmostEqual(self.pdf.doc[0].rect.width, 300, delta=0.1)
+        self.pdf.crop(0, (50, 50, 200, 150), [0])  # potong kedua kali
+        self.assertAlmostEqual(self.pdf.doc[0].rect.height, 100, delta=0.1)
+
+    def test_excel_and_images(self):
+        from openpyxl import load_workbook
+
+        page = self.pdf.doc[0]
+        for y in (200, 230, 260):
+            page.draw_line((72, y), (300, y))
+        for x in (72, 180, 300):
+            page.draw_line((x, 200), (x, 260))
+        for x, y, t in ((80, 220, "Kode"), (190, 220, "Nama"), (80, 250, "01"), (190, 250, "=Beras")):
+            page.insert_text((x, y), t)
+        target = str(self.dir / "a.xlsx")
+        self.pdf.export_excel(target)
+        sheet = load_workbook(target)["Halaman 1"]
+        cells = [[c.value for c in row] for row in sheet.iter_rows()]
+        self.assertIn(["Kode", "Nama"], cells)
+        self.assertIn(["01", "=Beras"], cells)
+        page.insert_image((300, 300, 400, 400), pixmap=page.get_pixmap())
+        self.assertEqual(len(self.pdf.extract_images(str(self.dir), "x")), 1)
 
     def test_export_pptx(self):
         from pptx import Presentation

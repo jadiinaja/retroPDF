@@ -13,7 +13,7 @@ $exclude = 'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'PySide6.QtQ
 
 & $python -m PyInstaller --noconfirm --log-level WARN --windowed --name retroPDF `
     --distpath "$base\app" --workpath "$base\build" --specpath "$base\build" `
-    @exclude (Join-Path $PSScriptRoot 'app.py')
+    --collect-submodules winrt @exclude (Join-Path $PSScriptRoot 'app.py')
 if ($LASTEXITCODE -ne 0) { throw 'PyInstaller gagal' }
 
 # Buang bagian yang tidak dipakai aplikasi
