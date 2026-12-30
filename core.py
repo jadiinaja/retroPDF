@@ -363,6 +363,69 @@ class PdfDoc:
 
         self.change(run)
 
+    def copy_pages(self, pages: list[int]) -> bytes:
+        """Salinan halaman terpilih sebagai berkas PDF di memori (untuk Copy/Paste)."""
+        with pymupdf.open() as out:
+            for i in sorted(set(pages)):
+                out.insert_pdf(self.doc, from_page=i, to_page=i)
+            return out.tobytes()
+
+    def paste_pages(self, data: bytes, at: int):
+        def run():
+            with pymupdf.open(stream=data, filetype="pdf") as src:
+                self.doc.insert_pdf(src, start_at=min(at, len(self.doc)) if len(self.doc) else -1)
+
+        self.change(run)
+
+    def has_markup(self, pages: list[int]) -> bool:
+        """Apakah ada anotasi atau kolom formulir (hilang bila halaman dibentuk ulang)."""
+        return any(
+            next(self.doc[i].annots(), None) is not None or next(self.doc[i].widgets(), None) is not None
+            for i in pages
+        )
+
+    def redact_pages(self, pages: list[int]):
+        """Hapus permanen seluruh isi halaman terpilih (menjadi hitam)."""
+
+        def run():
+            for i in sorted(set(pages)):
+                page = self.doc[i]
+                page.add_redact_annot(page.rect * page.derotation_matrix, fill=(0, 0, 0))
+                page.apply_redactions(
+                    images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
+                    graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+                )
+
+        self.change(run)
+
+    def set_page_size(self, pages: list[int], width: float, height: float):
+        """Ubah ukuran kertas; isi halaman diskalakan pas. Mengikuti arah halaman."""
+
+        def run():
+            for i in sorted(set(pages)):
+                src = self.doc[i]  # ukuran tampilan (sudah memperhitungkan putaran)
+                rotation = src.rotation
+                landscape = src.rect.width > src.rect.height
+                big, small = max(width, height), min(width, height)
+                w, h = (big, small) if landscape else (small, big)
+                if rotation in (90, 270):
+                    w, h = h, w  # halaman baru dibuat tanpa putaran, lalu diputar lagi
+                new = self.doc.new_page(pno=i, width=w, height=h)
+                with pymupdf.open(stream=self.copy_pages([i + 1]), filetype="pdf") as one:
+                    one[0].set_rotation(0)  # show_pdf_page tidak memutar isi halaman sumber
+                    view = one[0].rect
+                    new.show_pdf_page(new.rect, one, 0)
+                    # tautan ikut dipindahkan agar tidak hilang
+                    fit = min(w / view.width, h / view.height)
+                    shift = pymupdf.Matrix(fit, 0, 0, fit, (w - view.width * fit) / 2, (h - view.height * fit) / 2)
+                    for link in one[0].get_links():
+                        if link["kind"] == pymupdf.LINK_URI:
+                            new.insert_link({**link, "from": pymupdf.Rect(link["from"]) * shift})
+                new.set_rotation(rotation)
+                self.doc.delete_page(i + 1)
+
+        self.change(run)
+
     def extract(self, pages: list[int], path: str):
         with pymupdf.open() as out:
             for i in pages:
@@ -855,15 +918,16 @@ class PdfDoc:
         finally:
             conv.close()
 
-    def ocr(self, progress=None) -> int:
+    def ocr(self, progress=None, pages: list[int] | None = None) -> int:
         """Tambah lapisan teks tak terlihat pada halaman scan agar bisa dicari dan disalin."""
 
         def run():
             done = 0
             font = pymupdf.Font("helv")
-            for i in range(len(self.doc)):
+            targets = list(range(len(self.doc))) if pages is None else sorted(set(pages))
+            for n, i in enumerate(targets):
                 if progress:
-                    progress(i, len(self.doc))
+                    progress(n, len(targets))
                 page = self.doc[i]
                 if page.get_text().strip():
                     continue

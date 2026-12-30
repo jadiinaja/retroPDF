@@ -4,6 +4,8 @@ Aplikasi desktop gratis untuk melihat, menggabungkan, dan mengedit PDF di Window
 
 ## Fitur
 
+- **Banyak dokumen:** setiap berkas terbuka di tab sendiri (Ctrl+W tutup, Ctrl+Tab pindah).
+- **Klik kanan** pada thumbnail atau halaman: salin/tempel antar dokumen, duplikat, ukuran halaman, putar, potong, hapus, ekstrak, OCR, cetak, dan sensor halaman.
 - **Halaman:** gabung (append) PDF dan gambar, sisipkan, susun ulang dengan diseret, hapus, putar, potong, ganti, ekstrak, pisah.
 - **Edit:** klik tulisan lalu ketik langsung di halaman (termasuk halaman hasil scan), tambah teks, stabilo, garis bawah, coret, catatan, kotak, gambar tanda tangan, sensor permanen.
 - **Dokumen:** isi formulir, watermark, header/footer, nomor halaman, Bates number, tautan, password, kompres, cari, cetak.

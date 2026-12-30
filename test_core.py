@@ -232,6 +232,62 @@ class CoreTest(unittest.TestCase):
         page.insert_image((300, 300, 400, 400), pixmap=page.get_pixmap())
         self.assertEqual(len(self.pdf.extract_images(str(self.dir), "x")), 1)
 
+    def test_copy_paste_duplicate(self):
+        data = self.pdf.copy_pages([1, 0])
+        other = PdfDoc()
+        other.paste_pages(data, 0)  # ke dokumen kosong
+        self.assertEqual(texts(other), ["A1", "A2"])
+        self.pdf.paste_pages(data, 1)
+        self.assertEqual(texts(self.pdf), ["A1", "A1", "A2", "A2"])
+        self.pdf.undo()
+        self.assertEqual(len(self.pdf), 2)
+
+    def test_set_page_size(self):
+        import numpy as np
+
+        def ink(page):
+            pix = page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY, alpha=False)
+            dark = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.stride)[:, : pix.width] < 128
+            ys, xs = np.nonzero(dark.any(1))[0], np.nonzero(dark.any(0))[0]
+            return [int(v) for v in (xs[0], ys[0], xs[-1], ys[-1])]
+
+        for rotation in (0, 90, 180, 270):
+            make_pdf(self.dir / "s.pdf", ["Ukuran"], rotation)
+            self.pdf.open(str(self.dir / "s.pdf"))
+            self.pdf.add_link(0, (72, 80, 200, 110), "bps.go.id")
+            before = ink(self.pdf.doc[0])
+            self.pdf.set_page_size([0], 420, 595)  # A5
+            page = self.pdf.doc[0]
+            self.assertEqual(page.rotation, rotation)
+            landscape = rotation in (90, 270)
+            self.assertAlmostEqual(page.rect.width, 595 if landscape else 420, delta=0.5)
+            self.assertAlmostEqual(page.rect.height, 420 if landscape else 595, delta=0.5)
+            scale = 420 / 595  # halaman A4 diperkecil ke A5, arah tetap
+            for got, was in zip(ink(page), before):
+                self.assertAlmostEqual(got, was * scale, delta=2)
+            self.assertEqual(len(page.get_links()), 1)
+
+    def test_ocr_selected_pages_only(self):
+        with pymupdf.open() as src:
+            page = src.new_page(width=300, height=100)
+            page.insert_text((20, 60), "Halaman Scan", fontsize=20)
+            pix = page.get_pixmap(dpi=200)
+        self.pdf = PdfDoc()
+        for _ in range(2):
+            self.pdf.doc.new_page(width=300, height=100).insert_image(pymupdf.Rect(0, 0, 300, 100), pixmap=pix)
+        self.assertEqual(self.pdf.ocr(pages=[1]), 1)
+        self.assertEqual(self.pdf.doc[0].get_text().strip(), "")
+        self.assertIn("Scan", self.pdf.doc[1].get_text())
+
+    def test_redact_pages_and_markup_check(self):
+        self.assertFalse(self.pdf.has_markup([0, 1]))
+        self.pdf.add_note(1, (100, 300), "catatan")
+        self.assertFalse(self.pdf.has_markup([0]))
+        self.assertTrue(self.pdf.has_markup([0, 1]))
+        self.pdf.redact_pages([0])
+        self.assertEqual(self.pdf.doc[0].get_text().strip(), "")
+        self.assertIn("A2", self.pdf.doc[1].get_text())
+
     def test_export_pptx(self):
         from pptx import Presentation
 

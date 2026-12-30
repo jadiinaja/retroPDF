@@ -25,11 +25,13 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QRubberBand,
     QScrollArea,
     QSpinBox,
     QSplitter,
+    QTabBar,
     QVBoxLayout,
     QWidget,
 )
@@ -57,6 +59,32 @@ TOOLS = [
     ("crop", "Potong", True),
     ("link", "Tautan", True),
 ]
+
+PAGE_SIZES = {
+    "A3": (842, 1191), "A4": (595, 842), "A5": (420, 595),
+    "Letter": (612, 792), "Legal": (612, 1008),
+}
+
+
+@dataclass
+class DocState:
+    """Satu dokumen yang terbuka di sebuah tab beserta posisi tampilannya."""
+
+    pdf: PdfDoc
+    page: int = 0
+    zoom: float = 1.3
+
+
+class DocTabs(QTabBar):
+    middle_clicked = Signal(int)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.MiddleButton:
+            i = self.tabAt(event.position().toPoint())
+            if i >= 0:
+                self.middle_clicked.emit(i)
+                return
+        super().mouseReleaseEvent(event)
 
 
 def to_qpixmap(page, zoom: float) -> QPixmap:
@@ -234,6 +262,11 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.pdf = PdfDoc()
+        self.docs = [DocState(self.pdf)]
+        self.cur = 0
+        self.page_clip: bytes | None = None
+        self.thumb_width = 120
+        self.crop_scope: list[int] | None = None
         self.page = 0
         self.tool = "view"
         self.zoom = 1.3
@@ -249,15 +282,19 @@ class MainWindow(QMainWindow):
         self.thumbs = Thumbnails()
         self.thumbs.setStyleSheet("QListWidget { background: #dfe6eb }")
         self.thumbs.currentRowChanged.connect(self.go_to)
+        self.thumbs.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.thumbs.customContextMenuRequested.connect(self.thumb_menu)
         self.thumbs.reordered.connect(lambda order: self.guard(lambda: self.pdf.reorder(order)))
         self.view = PageView()
         self.view.clicked.connect(self.on_click)
         self.view.dragged.connect(self.on_drag)
+        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.view.customContextMenuRequested.connect(self.view_menu)
         scroll = self.scroll = PageScroll(self)
         scroll.setWidget(self.view)
         scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         scroll.setStyleSheet("QScrollArea { background: #8796a3 } PageView { background: #8796a3; color: white }")
-        split = QSplitter()
+        split = self.split = QSplitter()
         split.addWidget(self.thumbs)
         split.addWidget(scroll)
         split.setSizes([180, 1000])
@@ -269,6 +306,24 @@ class MainWindow(QMainWindow):
         column.setSpacing(0)
         column.addWidget(self.ribbon)
         column.addWidget(self.format_bar)
+        self.tab_bar = DocTabs()
+        self.tab_bar.setTabsClosable(True)
+        self.tab_bar.setMovable(True)
+        self.tab_bar.setExpanding(False)
+        self.tab_bar.setDocumentMode(True)
+        self.tab_bar.setElideMode(Qt.TextElideMode.ElideMiddle)
+        self.tab_bar.addTab("Tanpa judul")
+        self.tab_bar.setStyleSheet(
+            "QTabBar { background: #e4eaee } "
+            "QTabBar::tab { background: #d3dce3; color: #22313f; padding: 6px 12px; margin-right: 2px;"
+            " border: 1px solid #b7c4cf; border-bottom: none; min-width: 110px; max-width: 240px }"
+            "QTabBar::tab:selected { background: white }"
+        )
+        self.tab_bar.currentChanged.connect(self.on_tab_changed)
+        self.tab_bar.tabCloseRequested.connect(self.close_tab)
+        self.tab_bar.tabMoved.connect(self.on_tab_moved)
+        self.tab_bar.middle_clicked.connect(self.close_tab)
+        column.addWidget(self.tab_bar)
         column.addWidget(split, 1)
         self.setCentralWidget(center)
         self.refresh()
@@ -301,6 +356,9 @@ class MainWindow(QMainWindow):
         save = mk("save", "Save", self.save, "Ctrl+S", "Simpan")
         save_as = mk("save", "Save As...", self.save_as, "Ctrl+Shift+S", "Simpan sebagai")
         print_ = mk("print", "Print", self.print_doc, "Ctrl+P", "Cetak")
+        close = mk("delete", "Close", lambda: self.close_tab(self.cur), "Ctrl+W", "Tutup tab ini")
+        mk("find", "Next Tab", lambda: self.step_tab(1), "Ctrl+Tab")
+        mk("find", "Previous Tab", lambda: self.step_tab(-1), "Ctrl+Shift+Tab")
         undo = mk("undo", "Undo", lambda: self.guard(self.pdf.undo), "Ctrl+Z", "Urungkan")
         redo = mk("redo", "Redo", lambda: self.guard(self.pdf.redo), "Ctrl+Y", "Ulangi")
         find = mk("find", "Find", self.find, "Ctrl+F", "Cari teks; F3 untuk berikutnya")
@@ -355,7 +413,7 @@ class MainWindow(QMainWindow):
 
         zoom = ("zoom_in", "Zoom", [zoom_in, zoom_out, zoom_fit])
         self.ribbon = Ribbon(
-            [open_, save, save_as, compress, None, combine, None, print_],
+            [open_, save, save_as, compress, None, combine, None, print_, None, close],
             [open_, save, print_, undo, redo],
             [hand, edit, zoom],
             [
@@ -463,7 +521,7 @@ class MainWindow(QMainWindow):
         self.thumbs.clear()
         for i in range(n):
             page = self.pdf.doc[i]
-            zoom = 120 / max(page.rect.width, page.rect.height * 0.75)
+            zoom = self.thumb_width / max(page.rect.width, page.rect.height * 0.75)
             item = QListWidgetItem(QIcon(to_qpixmap(page, zoom)), str(i + 1))
             item.setData(Qt.ItemDataRole.UserRole, i)
             self.thumbs.addItem(item)
@@ -477,6 +535,8 @@ class MainWindow(QMainWindow):
         self.page_box.blockSignals(False)
         name = Path(self.pdf.path).name if self.pdf.path else "Tanpa judul"
         self.setWindowTitle(f"{'* ' if self.pdf.dirty else ''}{name} - retroPDF")
+        self.tab_bar.setTabText(self.cur, ("* " if self.pdf.dirty else "") + name.replace("&", "&&"))
+        self.tab_bar.setTabToolTip(self.cur, self.pdf.path or "")
         self.render()
 
     def render(self):
@@ -519,6 +579,8 @@ class MainWindow(QMainWindow):
     def set_tool(self, key: str):
         self.finish_edit()
         self.tool = key
+        if key != "crop":
+            self.crop_scope = None
         self.view.drag_mode = next(t[2] for t in TOOLS if t[0] == key)
         self.view.pan_area = self.scroll if key == "view" else None
         cursors = {"view": Qt.CursorShape.OpenHandCursor, "edit": Qt.CursorShape.IBeamCursor}
@@ -711,7 +773,7 @@ class MainWindow(QMainWindow):
         elif self.tool == "box":
             self.guard(lambda: self.pdf.add_box(page, rect))
         elif self.tool == "crop":
-            pages = self.selected()
+            pages = self.crop_scope or self.selected()
             self.guard(lambda: self.pdf.crop(page, rect, pages))
         elif self.tool == "link":
             url, ok = QInputDialog.getText(self, "Tautan", "Alamat web:")
@@ -750,10 +812,78 @@ class MainWindow(QMainWindow):
             return self.save()
         return answer == buttons.Discard
 
+    # ---------- tab dokumen ----------
+    def save_view_state(self):
+        state = self.docs[self.cur]
+        state.page, state.zoom = self.page, self.zoom
+
+    def load_doc(self):
+        state = self.docs[self.cur]
+        self.pdf, self.page, self.zoom = state.pdf, state.page, state.zoom
+        self.hits = []
+        self.crop_scope = None
+        self.refresh()
+
+    def add_doc(self, pdf: PdfDoc):
+        self.finish_edit()
+        self.save_view_state()
+        self.docs.append(DocState(pdf))
+        self.tab_bar.blockSignals(True)
+        index = self.tab_bar.addTab("")
+        self.tab_bar.setCurrentIndex(index)
+        self.tab_bar.blockSignals(False)
+        self.cur = index
+        self.load_doc()
+
+    def on_tab_changed(self, index: int):
+        if index < 0 or index == self.cur or index >= len(self.docs):
+            return
+        self.finish_edit()
+        self.save_view_state()
+        self.cur = index
+        self.load_doc()
+
+    def on_tab_moved(self, source: int, target: int):
+        self.docs.insert(target, self.docs.pop(source))
+        self.cur = self.tab_bar.currentIndex()
+
+    def step_tab(self, step: int):
+        self.tab_bar.setCurrentIndex((self.cur + step) % len(self.docs))
+
+    def close_tab(self, index: int):
+        if not 0 <= index < len(self.docs):
+            return
+        if index == self.cur:
+            self.finish_edit()
+        state = self.docs[index]
+        if state.pdf.dirty and len(state.pdf):
+            self.tab_bar.setCurrentIndex(index)
+            if not self.confirm_discard():
+                return
+        was_current = index == self.cur
+        if len(self.docs) == 1:
+            self.docs[0] = DocState(PdfDoc())
+            self.load_doc()
+            return
+        del self.docs[index]
+        self.tab_bar.blockSignals(True)
+        self.tab_bar.removeTab(index)
+        self.tab_bar.blockSignals(False)
+        self.cur = self.tab_bar.currentIndex()
+        if was_current:
+            self.load_doc()
+
     def open_path(self, path: str):
-        def run():
+        """Buka berkas di tab baru (atau pindah ke tabnya bila sudah terbuka)."""
+        key = os.path.normcase(os.path.abspath(path))
+        for i, state in enumerate(self.docs):
+            if state.pdf.path and os.path.normcase(os.path.abspath(state.pdf.path)) == key:
+                self.tab_bar.setCurrentIndex(i)
+                return
+        pdf = PdfDoc()
+        try:
             try:
-                self.pdf.open(path)
+                pdf.open(path)
             except PermissionError as exc:
                 if str(exc) != "password":
                     raise
@@ -761,18 +891,22 @@ class MainWindow(QMainWindow):
                 if password is None:
                     return
                 try:
-                    self.pdf.open(path, password)
+                    pdf.open(path, password)
                 except PermissionError:
                     raise ValueError("Password salah")
-            self.page = 0
-
-        self.guard(run)
+        except Exception as exc:
+            self.error(str(exc) or type(exc).__name__)
+            return
+        if not len(self.pdf) and not self.pdf.dirty:  # tab kosong dipakai ulang
+            self.finish_edit()
+            self.docs[self.cur] = DocState(pdf)
+            self.load_doc()
+        else:
+            self.add_doc(pdf)
 
     def open_dialog(self):
-        if not self.confirm_discard():
-            return
-        path, _ = QFileDialog.getOpenFileName(self, "Buka", "", ANY_FILTER)
-        if path:
+        paths, _ = QFileDialog.getOpenFileNames(self, "Buka", "", ANY_FILTER)
+        for path in paths:
             self.open_path(path)
 
     def save(self) -> bool:
@@ -849,20 +983,25 @@ class MainWindow(QMainWindow):
         if path:
             self.guard(lambda: self.pdf.export_text(path))
 
-    def print_doc(self):
+    def print_doc(self, pages: list[int] | None = None):
         if not self.need_doc():
             return
         printer = QPrinter(QPrinter.PrinterMode.HighResolution)
         dialog = QPrintDialog(printer, self)
-        dialog.setMinMax(1, len(self.pdf))
+        if pages is None:
+            dialog.setMinMax(1, len(self.pdf))
         if not dialog.exec():
             return
-        first, last = printer.fromPage() or 1, printer.toPage() or len(self.pdf)
+        if pages is None:
+            first, last = printer.fromPage() or 1, printer.toPage() or len(self.pdf)
+            order = list(range(first - 1, last))
+        else:
+            order = sorted(pages)
 
         def run():
             painter = QPainter(printer)
             try:
-                for n, i in enumerate(range(first - 1, last)):
+                for n, i in enumerate(order):
                     if n:
                         printer.newPage()
                     pixmap = to_qpixmap(self.pdf.doc[i], 200 / 72)
@@ -896,20 +1035,20 @@ class MainWindow(QMainWindow):
     def blank(self):
         self.guard(lambda: self.pdf.insert_blank(self.page + 1 if len(self.pdf) else 0))
 
-    def delete(self):
+    def delete(self, pages: list[int] | None = None):
         if self.need_doc():
-            pages = self.selected()
+            pages = pages or self.selected()
             self.guard(lambda: self.pdf.delete(pages))
 
-    def rotate(self, angle: int):
+    def rotate(self, angle: int, pages: list[int] | None = None):
         if self.need_doc():
-            pages = self.selected()
+            pages = pages or self.selected()
             self.guard(lambda: self.pdf.rotate(pages, angle))
 
-    def extract(self):
+    def extract(self, pages: list[int] | None = None):
         if not self.need_doc():
             return
-        default = ",".join(str(i + 1) for i in self.selected())
+        default = ",".join(str(i + 1) for i in (pages or self.selected()))
         spec, ok = QInputDialog.getText(
             self, "Ekstrak", "Halaman (mis. 1-3,5):", QLineEdit.EchoMode.Normal, default
         )
@@ -983,7 +1122,7 @@ class MainWindow(QMainWindow):
             self.guard(lambda: self.pdf.set_password(text))
             self.statusBar().showMessage("Berlaku setelah disimpan", 8000)
 
-    def ocr(self):
+    def ocr(self, pages: list[int] | None = None):
         if not self.need_doc():
             return
         def progress(i, total):
@@ -991,8 +1130,114 @@ class MainWindow(QMainWindow):
             QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
 
         done = []
-        if self.guard(lambda: done.append(self.pdf.ocr(progress))):
+        if self.guard(lambda: done.append(self.pdf.ocr(progress, pages))):
             self.statusBar().showMessage(f"OCR selesai: {done[0]} halaman dikenali", 8000)
+
+    # ---------- menu klik kanan ----------
+    def copy_pages(self, pages: list[int]):
+        self.page_clip = self.pdf.copy_pages(pages)
+        self.statusBar().showMessage(f"{len(pages)} halaman disalin. Tempel lewat klik kanan.", 6000)
+
+    def paste_pages(self, at: int):
+        if self.page_clip is None:
+            return
+        self.page = at
+        self.guard(lambda: self.pdf.paste_pages(self.page_clip, at))
+
+    def duplicate_pages(self, pages: list[int]):
+        data = self.pdf.copy_pages(pages)
+        self.page = pages[-1] + 1
+        self.guard(lambda: self.pdf.paste_pages(data, pages[-1] + 1))
+
+    def set_size(self, pages: list[int], size: tuple):
+        if self.pdf.has_markup(pages):
+            answer = QMessageBox.question(
+                self,
+                "Set Page Size",
+                "Catatan, stabilo, dan kolom formulir pada halaman ini akan hilang saat ukuran diubah. Lanjutkan?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.guard(lambda: self.pdf.set_page_size(pages, *size))
+
+    def crop_pages(self, pages: list[int]):
+        self.set_tool("crop")
+        self.crop_scope = pages
+        self.statusBar().showMessage(f"Seret area yang ingin dipertahankan; berlaku untuk {len(pages)} halaman", 10000)
+
+    def redact_pages(self, pages: list[int]):
+        answer = QMessageBox.question(
+            self, "Redact", f"Hapus permanen seluruh isi {len(pages)} halaman terpilih? Isinya diganti hitam."
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.guard(lambda: self.pdf.redact_pages(pages))
+
+    def set_thumb_width(self, width: int):
+        self.thumb_width = width
+        self.thumbs.setIconSize(QSize(width, width * 4 // 3))
+        total = sum(self.split.sizes())
+        self.split.setSizes([width + 60, max(total - width - 60, 200)])
+        self.refresh()
+
+    def page_menu(self, pages: list[int], from_view: bool = False) -> QMenu:
+        pages = sorted(set(pages))
+        last = pages[-1]
+        menu = QMenu(self)
+
+        def add(parent, text, slot, enabled=True):
+            action = parent.addAction(text)
+            action.setEnabled(enabled)
+            action.triggered.connect(lambda _=False, run=slot: run())
+            return action
+
+        if from_view:
+            add(menu, "Zoom In", lambda: self.set_zoom(self.zoom * 1.2))
+            add(menu, "Zoom Out", lambda: self.set_zoom(self.zoom / 1.2))
+            add(menu, "Fit Width", self.fit_width)
+            menu.addSeparator()
+        add(menu, "Copy", lambda: self.copy_pages(pages))
+        add(menu, "Paste", lambda: self.paste_pages(last + 1), self.page_clip is not None)
+        menu.addSeparator()
+        add(menu, "Insert Blank Page", lambda: (setattr(self, "page", last + 1), self.guard(lambda: self.pdf.insert_blank(last + 1))))
+        add(menu, "Duplicate", lambda: self.duplicate_pages(pages))
+        sizes = menu.addMenu("Set Page Size")
+        for name, size in PAGE_SIZES.items():
+            add(sizes, name, lambda size=size: self.set_size(pages, size))
+        menu.addSeparator()
+        add(menu, "Print Pages...", lambda: self.print_doc(pages))
+        menu.addSeparator()
+        add(menu, "Crop Pages...", lambda: self.crop_pages(pages))
+        add(menu, "Delete Pages...", lambda: self.delete(pages))
+        add(menu, "Extract Pages...", lambda: self.extract(pages))
+        add(menu, "OCR Pages...", lambda: self.ocr(pages))
+        turn = menu.addMenu("Rotate Pages")
+        add(turn, "Kanan 90\u00b0", lambda: self.rotate(90, pages))
+        add(turn, "Kiri 90\u00b0", lambda: self.rotate(-90, pages))
+        add(turn, "180\u00b0", lambda: self.rotate(180, pages))
+        menu.addSeparator()
+        add(menu, "Redact Page(s)", lambda: self.redact_pages(pages))
+        menu.addSeparator()
+        thumbs = menu.addMenu("Thumbnails")
+        for name, width in (("Kecil", 80), ("Sedang", 120), ("Besar", 180)):
+            add(thumbs, name, lambda width=width: self.set_thumb_width(width)).setCheckable(True)
+            thumbs.actions()[-1].setChecked(self.thumb_width == width)
+        return menu
+
+    def thumb_menu(self, pos):
+        if not len(self.pdf):
+            return
+        item = self.thumbs.itemAt(pos)
+        if item is not None and not item.isSelected():
+            self.thumbs.clearSelection()
+            self.thumbs.setCurrentItem(item)
+            item.setSelected(True)
+        self.page_menu(self.selected()).exec(self.thumbs.viewport().mapToGlobal(pos))
+
+    def view_menu(self, pos):
+        if not len(self.pdf):
+            return
+        self.finish_edit()
+        self.page_menu([self.page], from_view=True).exec(self.view.mapToGlobal(pos))
 
     def find(self):
         if not self.need_doc():
@@ -1026,17 +1271,18 @@ class MainWindow(QMainWindow):
             for u in event.mimeData().urls()
             if Path(u.toLocalFile()).suffix.lower() in IMAGE_EXT | {".pdf"}
         ]
-        if not paths:
-            return
-        if len(self.pdf):
-            self.add_files(paths)
-        else:
-            self.open_path(paths[0])
-            if paths[1:] and len(self.pdf):
-                self.add_files(paths[1:])
+        for path in paths:
+            self.open_path(path)
 
     def closeEvent(self, event):
-        event.accept() if self.confirm_discard() else event.ignore()
+        self.finish_edit()
+        for i, state in enumerate(self.docs):
+            if state.pdf.dirty and len(state.pdf):
+                self.tab_bar.setCurrentIndex(i)
+                if not self.confirm_discard():
+                    event.ignore()
+                    return
+        event.accept()
 
 
 def selftest(folder: str) -> int:
