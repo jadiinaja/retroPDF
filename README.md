@@ -38,6 +38,8 @@ python test_core.py
 - Edit teks tidak menyusun ulang paragraf, dan jenis huruf bisa sedikit berbeda.
 - Belum ada tanda tangan digital bersertifikat, perbandingan PDF, PDF/A, dan pembuatan PDF dari dokumen Office.
 
-## Lisensi pustaka
+## Lisensi
 
-retroPDF memakai [PyMuPDF](https://github.com/pymupdf/PyMuPDF), yang berlisensi AGPL-3.0 atau komersial. Perhatikan syaratnya jika aplikasi ini dibagikan.
+retroPDF dirilis di bawah [GNU AGPL-3.0](LICENSE).
+
+Aplikasi ini memakai [PyMuPDF](https://github.com/pymupdf/PyMuPDF), yang berlisensi AGPL-3.0 atau komersial. Pustaka lain mengikuti lisensinya masing-masing.
