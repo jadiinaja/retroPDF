@@ -13,6 +13,7 @@ $exclude = 'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'PySide6.QtQ
 
 & $python -m PyInstaller --noconfirm --log-level WARN --windowed --name retroPDF `
     --distpath "$base\app" --workpath "$base\build" --specpath "$base\build" `
+    --icon "$PSScriptRoot\assets\logo.ico" --add-data "$PSScriptRoot\assets\logo.ico;assets" `
     --collect-submodules winrt @exclude (Join-Path $PSScriptRoot 'app.py')
 if ($LASTEXITCODE -ne 0) { throw 'PyInstaller gagal' }
 

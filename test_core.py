@@ -288,6 +288,81 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(self.pdf.doc[0].get_text().strip(), "")
         self.assertIn("A2", self.pdf.doc[1].get_text())
 
+    def test_movable_image(self):
+        import numpy as np
+        from PIL import Image
+
+        # kiri transparan, kanan merah: ketahuan bila terbalik atau tidak tembus pandang
+        picture = Image.new("RGBA", (100, 50), (0, 0, 0, 0))
+        picture.paste((255, 0, 0, 255), (50, 0, 100, 50))
+        picture.save(self.dir / "ttd.png")
+
+        def red(page):
+            pix = page.get_pixmap(alpha=False)
+            a = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3).astype(int)
+            ys, xs = np.nonzero((a[..., 0] > 200) & (a[..., 1] < 80))
+            return [int(v) for v in (xs.min(), ys.min(), xs.max(), ys.max())]
+
+        for rotation in (0, 90, 180, 270):
+            make_pdf(self.dir / "m.pdf", ["X"], rotation)
+            self.pdf.open(str(self.dir / "m.pdf"))
+            xref = self.pdf.add_image(0, (200, 200, 400, 300), str(self.dir / "ttd.png"))
+            for got, want in zip(red(self.pdf.doc[0]), (300, 200, 399, 299)):
+                self.assertAlmostEqual(got, want, delta=2)
+            self.pdf.move_image(0, xref, (100, 300, 200, 350))
+            saved = str(self.dir / f"m{rotation}.pdf")
+            self.pdf.save(saved)
+            self.pdf.open(saved)  # tetap bisa digeser setelah disimpan
+            (xref, box), = self.pdf.images(0)
+            for got, want in zip(box, (100, 300, 200, 350)):
+                self.assertAlmostEqual(got, want, delta=0.5)
+            for got, want in zip(red(self.pdf.doc[0]), (150, 300, 199, 349)):
+                self.assertAlmostEqual(got, want, delta=2)
+            self.pdf.delete_image(0, xref)
+            self.assertEqual(self.pdf.images(0), [])
+            self.pdf.undo()
+            self.assertEqual(len(self.pdf.images(0)), 1)
+            self.pdf.redact(0, (90, 290, 210, 360))  # sensor ikut membuang gambar
+            self.assertEqual(self.pdf.images(0), [])
+
+    def test_move_embedded_image(self):
+        from PIL import Image
+
+        picture = Image.new("RGBA", (100, 50), (0, 0, 0, 0))
+        picture.paste((255, 0, 0, 255), (50, 0, 100, 50))
+        picture.save(self.dir / "cap.png")
+        for rotation in (0, 90, 180, 270):
+            with pymupdf.open() as doc:
+                page = doc.new_page()
+                page.insert_text((72, 100), "Tanda tangan", fontsize=14)
+                page.insert_image((60, 80, 260, 180), filename=str(self.dir / "cap.png"))
+                page.insert_image((300, 400, 500, 500), filename=str(self.dir / "cap.png"))  # sama, dipakai dua kali
+                page.set_rotation(rotation)
+                doc.save(self.dir / "e.pdf")
+            self.pdf.open(str(self.dir / "e.pdf"))
+            before = self.pdf.doc[0].get_pixmap().samples
+            (key, box), (_, other) = self.pdf.content_images(0)
+            # pindah ke tempat yang sama: tampilan tidak boleh berubah
+            xref = self.pdf.move_image(0, key, tuple(box))
+            after = self.pdf.doc[0].get_pixmap().samples
+            differ = sum(1 for a, b in zip(before, after) if abs(a - b) > 60)
+            self.assertLess(differ, len(before) * 0.001)
+            self.assertEqual(len(self.pdf.content_images(0)), 1)  # hanya satu yang diangkat
+            self.assertEqual([tuple(map(round, r)) for _, r in self.pdf.content_images(0)], [tuple(map(round, other))])
+            self.assertIn("Tanda tangan", self.pdf.doc[0].get_text().replace("\xa0", " "))
+            self.pdf.move_image(0, xref, (20, 20, 70, 45))
+            self.assertAlmostEqual(self.pdf.images(0)[0][1].width, 50, delta=25)
+            self.pdf.undo()
+            self.pdf.undo()
+            self.assertEqual(len(self.pdf.content_images(0)), 2)
+            self.pdf.delete_image(0, self.pdf.content_images(0)[1][0])
+            self.assertEqual(len(self.pdf.content_images(0)), 1)
+
+    def test_scan_background_is_not_movable(self):
+        page = self.pdf.doc[0]
+        page.insert_image(page.rect, pixmap=page.get_pixmap())
+        self.assertEqual(self.pdf.content_images(0), [])
+
     def test_export_pptx(self):
         from pptx import Presentation
 

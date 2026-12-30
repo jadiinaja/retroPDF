@@ -133,6 +133,7 @@ class InlineEditor(QLineEdit):
 class PageView(QLabel):
     clicked = Signal(float, float)
     dragged = Signal(float, float, float, float)
+    object_changed = Signal(int, object)
 
     def __init__(self):
         super().__init__()
@@ -141,6 +142,11 @@ class PageView(QLabel):
         self.start: QPoint | None = None
         self.pan_area: QScrollArea | None = None  # terisi saat alat Hand aktif
         self.targets: list[Target] = []
+        self.objects: list[tuple] = []  # gambar yang bisa digeser: (nomor, kotak view)
+        self.selected: int | None = None
+        self.grab: tuple | None = None  # (sudut atau None, titik awal, kotak awal)
+        self.live: pymupdf.Rect | None = None
+        self.base_cursor = Qt.CursorShape.OpenHandCursor
         self.hover: Target | None = None
         self.setMouseTracking(True)
         self.band = QRubberBand(QRubberBand.Shape.Rectangle, self)
@@ -149,11 +155,83 @@ class PageView(QLabel):
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton or self.pixmap().isNull():
             return
+        if self.objects or self.selected is not None:
+            point = self.to_point(event)
+            corner = self.corner_at(point)
+            if not corner:
+                # di mode Edit, klik pada tulisan tetap mengedit tulisan
+                on_text = self.targets and self.target_at(point.x, point.y)
+                self.selected = None if on_text else self.object_at(point)
+            self.update()
+            if self.selected is not None:
+                self.grab = (corner, point, pymupdf.Rect(self.object_rect(self.selected)))
+                return
         self.start = event.position().toPoint()
         self.grab_at = event.globalPosition().toPoint()
         if self.drag_mode:
             self.band.setGeometry(QRect(self.start, QSize()))
             self.band.show()
+
+    def object_rect(self, xref):
+        return next((r for x, r in self.objects if x == xref), None)
+
+    def object_at(self, point) -> int | None:
+        return next((x for x, r in reversed(self.objects) if r.contains(point)), None)
+
+    def corner_at(self, point):
+        """Sudut kotak terpilih yang berada di bawah penunjuk."""
+        rect = self.object_rect(self.selected)
+        if rect is None:
+            return None
+        reach = 8 / self.zoom
+        for name, corner in (("tl", rect.tl), ("tr", rect.tr), ("bl", rect.bl), ("br", rect.br)):
+            if abs(point.x - corner.x) <= reach and abs(point.y - corner.y) <= reach:
+                return name
+        return None
+
+    def to_point(self, event) -> pymupdf.Point:
+        p = event.position()
+        return pymupdf.Point(p.x() / self.zoom, p.y() / self.zoom)
+
+    def dragged_rect(self, point) -> pymupdf.Rect:
+        corner, start, rect = self.grab
+        limit = pymupdf.Rect(0, 0, self.width() / self.zoom, self.height() / self.zoom)
+        if corner is None:  # geser, tetap di dalam halaman
+            dx = min(max(point.x - start.x, -rect.x0), limit.x1 - rect.x1)
+            dy = min(max(point.y - start.y, -rect.y0), limit.y1 - rect.y1)
+            return rect + (dx, dy, dx, dy)
+        # ubah ukuran dari sudut, perbandingan sisi tetap; sudut seberangnya diam
+        anchor = {"tl": rect.br, "tr": rect.bl, "bl": rect.tr, "br": rect.tl}[corner]
+        sx = -1 if corner[1] == "l" else 1
+        sy = -1 if corner[0] == "t" else 1
+        scale = max((point.x - anchor.x) * sx / rect.width, (point.y - anchor.y) * sy / rect.height)
+        scale = max(scale, 12 / min(rect.width, rect.height))
+        other = pymupdf.Point(anchor.x + sx * rect.width * scale, anchor.y + sy * rect.height * scale)
+        return pymupdf.Rect(anchor, other).normalize()
+
+    def paint_selection(self, painter):
+        rect = self.object_rect(self.selected)
+        if rect is None:
+            return
+        zoom = pymupdf.Matrix(self.zoom, self.zoom)
+        old = (rect * zoom).irect
+        shown = old
+        if self.live is not None:
+            shown = (self.live * zoom).irect
+            painter.setOpacity(0.6)
+            painter.drawPixmap(
+                QRect(shown.x0, shown.y0, shown.width, shown.height),
+                self.pixmap(),
+                QRect(old.x0, old.y0, old.width, old.height),
+            )
+            painter.setOpacity(1)
+        painter.setPen(QPen(QColor(26, 115, 232), 1.5))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(shown.x0, shown.y0, shown.width, shown.height)
+        painter.setBrush(QColor("white"))
+        for x in (shown.x0, shown.x1):
+            for y in (shown.y0, shown.y1):
+                painter.drawRect(x - 4, y - 4, 8, 8)
 
     def target_at(self, x: float, y: float) -> Target | None:
         inside = [t for t in self.targets if t.rect.contains(pymupdf.Point(x, y))]
@@ -161,9 +239,10 @@ class PageView(QLabel):
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        if not self.targets:
+        if not self.targets and self.selected is None:
             return
         painter = QPainter(self)
+        self.paint_selection(painter)
         for target in self.targets:
             r = target.rect * pymupdf.Matrix(self.zoom, self.zoom)
             hovered = target is self.hover
@@ -173,6 +252,20 @@ class PageView(QLabel):
         painter.end()
 
     def mouseMoveEvent(self, event):
+        if self.grab:
+            self.live = self.dragged_rect(self.to_point(event))
+            self.update()
+            return
+        if self.objects and self.start is None:
+            point = self.to_point(event)
+            corner = self.corner_at(point)
+            if corner:
+                shape = Qt.CursorShape.SizeFDiagCursor if corner in ("tl", "br") else Qt.CursorShape.SizeBDiagCursor
+            elif self.object_at(point) is not None:
+                shape = Qt.CursorShape.SizeAllCursor
+            else:
+                shape = self.base_cursor
+            self.setCursor(shape)
         if self.pan_area and self.start is not None:
             now = event.globalPosition().toPoint()
             step, self.grab_at = now - self.grab_at, now
@@ -190,6 +283,13 @@ class PageView(QLabel):
             self.band.setGeometry(QRect(self.start, event.position().toPoint()).normalized())
 
     def mouseReleaseEvent(self, event):
+        if self.grab:
+            live, before = self.live, self.grab[2]
+            self.grab = self.live = None
+            self.update()
+            if live is not None and max(abs(a - b) for a, b in zip(live, before)) > 1:
+                self.object_changed.emit(self.selected, live)
+            return
         if self.start is None:
             return
         end = event.position().toPoint()
@@ -288,6 +388,8 @@ class MainWindow(QMainWindow):
         self.view = PageView()
         self.view.clicked.connect(self.on_click)
         self.view.dragged.connect(self.on_drag)
+        self.view.object_changed.connect(self.move_object)
+        self.thumbs.itemClicked.connect(lambda _: self.deselect())
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self.view_menu)
         scroll = self.scroll = PageScroll(self)
@@ -515,6 +617,7 @@ class MainWindow(QMainWindow):
 
     def refresh(self):
         self.target_cache.clear()
+        self.view.selected = None
         n = len(self.pdf)
         self.page = max(0, min(self.page, n - 1))
         self.thumbs.blockSignals(True)
@@ -557,12 +660,19 @@ class MainWindow(QMainWindow):
         self.view.adjustSize()
         self.view.hover = None
         self.view.targets = self.targets() if self.tool == "edit" else []
+        objects = self.pdf.images(self.page) if self.tool in ("view", "image", "edit") else []
+        if self.tool == "edit":  # gambar yang sudah menyatu hanya bisa dipilih di mode Edit
+            objects = self.pdf.content_images(self.page) + objects
+        self.view.objects = objects
+        if self.view.object_rect(self.view.selected) is None:
+            self.view.selected = None
         self.view.update()
 
     def go_to(self, page: int):
         if not 0 <= page < len(self.pdf):
             return
         self.finish_edit()
+        self.view.selected = None
         self.page = page
         if self.thumbs.currentRow() != page:
             self.thumbs.setCurrentRow(page)
@@ -584,14 +694,15 @@ class MainWindow(QMainWindow):
         self.view.drag_mode = next(t[2] for t in TOOLS if t[0] == key)
         self.view.pan_area = self.scroll if key == "view" else None
         cursors = {"view": Qt.CursorShape.OpenHandCursor, "edit": Qt.CursorShape.IBeamCursor}
-        self.view.setCursor(cursors.get(key, Qt.CursorShape.CrossCursor))
+        self.view.base_cursor = cursors.get(key, Qt.CursorShape.CrossCursor)
+        self.view.setCursor(self.view.base_cursor)
         self.tool_acts[key].setChecked(True)
         self.format_bar.setVisible(key == "edit")
         hints = {
-            "edit": "Klik tulisan lalu ketik langsung. Enter = terapkan, Esc = batal",
+            "edit": "Klik tulisan lalu ketik (Enter = terapkan). Gambar/stempel: klik lalu seret atau tarik sudutnya",
             "text": "Klik posisi teks baru",
             "redact": "Seret kotak: isinya dihapus permanen",
-            "image": "Seret kotak tempat gambar atau tanda tangan",
+            "image": "Klik atau seret kotak untuk menempel gambar/tanda tangan; setelah itu bisa digeser",
         }
         self.statusBar().showMessage(hints.get(key, ""))
         self.render()
@@ -622,6 +733,8 @@ class MainWindow(QMainWindow):
                 self.guard(lambda: self.pdf.add_note(page, point, text))
         elif self.tool == "form":
             self.fill_field(page, point)
+        elif self.tool == "image":
+            self.place_image((x, y, x + 160, y + 160), centered_at=point)
 
     # ---------- edit langsung di halaman ----------
     def targets(self) -> list[Target]:
@@ -786,9 +899,37 @@ class MainWindow(QMainWindow):
             if answer == QMessageBox.StandardButton.Yes:
                 self.guard(lambda: self.pdf.redact(page, rect))
         elif self.tool == "image":
-            path, _ = QFileDialog.getOpenFileName(self, "Pilih gambar", "", IMAGE_FILTER)
-            if path:
-                self.guard(lambda: self.pdf.add_image(page, rect, path))
+            self.place_image(rect)
+
+    # ---------- gambar ----------
+    def place_image(self, rect, centered_at=None):
+        path, _ = QFileDialog.getOpenFileName(self, "Pilih gambar", "", IMAGE_FILTER)
+        if not path:
+            return
+        if centered_at:
+            x, y = centered_at
+            rect = (x - 80, y - 80, x + 80, y + 80)
+        added = []
+        if self.guard(lambda: added.append(self.pdf.add_image(self.page, rect, path))):
+            self.set_tool("view")
+            self.select_object(added[0])
+            self.statusBar().showMessage("Seret untuk memindah, tarik sudut untuk ukuran, Del untuk menghapus", 10000)
+
+    def select_object(self, xref):
+        self.view.selected = xref if self.view.object_rect(xref) is not None else None
+        self.view.update()
+
+    def deselect(self):
+        self.view.selected = None
+        self.view.update()
+
+    def move_object(self, xref: int, rect):
+        moved = []
+        if self.guard(lambda: moved.append(self.pdf.move_image(self.page, xref, rect))):
+            self.select_object(moved[0])
+
+    def delete_object(self, xref: int):
+        self.guard(lambda: self.pdf.delete_image(self.page, xref))
 
     # ---------- berkas ----------
     def ask_password(self, path: str) -> str | None:
@@ -1036,6 +1177,9 @@ class MainWindow(QMainWindow):
         self.guard(lambda: self.pdf.insert_blank(self.page + 1 if len(self.pdf) else 0))
 
     def delete(self, pages: list[int] | None = None):
+        if pages is None and self.view.selected is not None:
+            self.delete_object(self.view.selected)  # Del pada gambar terpilih
+            return
         if self.need_doc():
             pages = pages or self.selected()
             self.guard(lambda: self.pdf.delete(pages))
@@ -1237,7 +1381,15 @@ class MainWindow(QMainWindow):
         if not len(self.pdf):
             return
         self.finish_edit()
-        self.page_menu([self.page], from_view=True).exec(self.view.mapToGlobal(pos))
+        z = self.view.zoom
+        xref = self.view.object_at(pymupdf.Point(pos.x() / z, pos.y() / z))
+        if xref is not None:
+            self.select_object(xref)
+            menu = QMenu(self)
+            menu.addAction("Delete Image").triggered.connect(lambda _=False: self.delete_object(xref))
+        else:
+            menu = self.page_menu([self.page], from_view=True)
+        menu.exec(self.view.mapToGlobal(pos))
 
     def find(self):
         if not self.need_doc():
@@ -1312,6 +1464,7 @@ def selftest(folder: str) -> int:
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    app.setWindowIcon(QIcon(str(Path(__file__).parent / "assets" / "logo.ico")))
     app.styleHints().setColorScheme(Qt.ColorScheme.Light)
     if sys.argv[1:2] == ["--selftest"]:
         try:

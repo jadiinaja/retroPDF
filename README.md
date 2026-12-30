@@ -1,4 +1,4 @@
-# retroPDF
+# <img src="assets/logo.svg" width="36" alt=""> retroPDF
 
 Aplikasi desktop gratis untuk melihat, menggabungkan, dan mengedit PDF di Windows.
 
@@ -7,7 +7,7 @@ Aplikasi desktop gratis untuk melihat, menggabungkan, dan mengedit PDF di Window
 - **Banyak dokumen:** setiap berkas terbuka di tab sendiri (Ctrl+W tutup, Ctrl+Tab pindah).
 - **Klik kanan** pada thumbnail atau halaman: salin/tempel antar dokumen, duplikat, ukuran halaman, putar, potong, hapus, ekstrak, OCR, cetak, dan sensor halaman.
 - **Halaman:** gabung (append) PDF dan gambar, sisipkan, susun ulang dengan diseret, hapus, putar, potong, ganti, ekstrak, pisah.
-- **Edit:** klik tulisan lalu ketik langsung di halaman (termasuk halaman hasil scan), tambah teks, stabilo, garis bawah, coret, catatan, kotak, gambar tanda tangan, sensor permanen.
+- **Edit:** klik tulisan lalu ketik langsung di halaman (termasuk halaman hasil scan), tambah teks, stabilo, garis bawah, coret, catatan, kotak, gambar tanda tangan (bisa digeser dan diubah ukurannya, termasuk gambar yang sudah ada di PDF lewat alat Edit), sensor permanen.
 - **Dokumen:** isi formulir, watermark, header/footer, nomor halaman, Bates number, tautan, password, kompres, cari, cetak.
 - **Ekspor:** Word, Excel, PowerPoint (satu halaman menjadi satu slide gambar), PNG, teks, dan gambar di dalam dokumen.
 - **OCR:** memakai OCR bawaan Windows, tanpa pemasangan tambahan.

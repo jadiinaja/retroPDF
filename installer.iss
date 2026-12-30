@@ -1,5 +1,5 @@
 ; Membuat retroPDF-Setup.exe dengan Inno Setup 6. Jalankan build.ps1 dulu.
-#define Version "1.0.0"
+#define Version "1.0.1"
 #define Base GetEnv('LOCALAPPDATA') + "\retroPDF"
 
 [Setup]
@@ -16,6 +16,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 LicenseFile=LICENSE
+SetupIconFile=assets\logo.ico
 OutputDir={#Base}\release
 OutputBaseFilename=retroPDF-Setup
 UninstallDisplayIcon={app}\retroPDF.exe

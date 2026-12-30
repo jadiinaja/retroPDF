@@ -4,6 +4,7 @@ import asyncio
 import io
 import math
 import os
+import re
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ import cv2
 import numpy as np
 import pymupdf
 from fontTools.ttLib import TTCollection, TTFont
+from PIL import Image, ImageOps
 
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}
 MAX_UNDO = 30
@@ -390,7 +392,9 @@ class PdfDoc:
         def run():
             for i in sorted(set(pages)):
                 page = self.doc[i]
-                page.add_redact_annot(page.rect * page.derotation_matrix, fill=(0, 0, 0))
+                area = page.rect * page.derotation_matrix
+                self._drop_images(page, area)
+                page.add_redact_annot(area, fill=(0, 0, 0))
                 page.apply_redactions(
                     images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
                     graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
@@ -745,7 +749,9 @@ class PdfDoc:
 
         def run():
             page = self.doc[page_no]
-            page.add_redact_annot(pymupdf.Rect(rect) * page.derotation_matrix, fill=(0, 0, 0))
+            area = pymupdf.Rect(rect) * page.derotation_matrix
+            self._drop_images(page, area)
+            page.add_redact_annot(area, fill=(0, 0, 0))
             page.apply_redactions(
                 images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
                 graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
@@ -753,16 +759,133 @@ class PdfDoc:
 
         self.change(run)
 
-    def add_image(self, page_no: int, rect, path: str):
+    # ---------- gambar yang bisa digeser ----------
+    # Gambar disimpan sebagai anotasi "stamp", bukan dilebur ke isi halaman,
+    # sehingga tetap bisa dipindah setelah berkas disimpan dan dibuka lagi.
+    def add_image(self, page_no: int, rect, path: str) -> int:
+        """Tempel gambar pas di dalam kotak (koordinat view); kembalikan nomor objeknya."""
+        with Image.open(path) as source:
+            picture = ImageOps.exif_transpose(source).convert("RGBA")
+        box = pymupdf.Rect(rect)
+        fit = min(box.width / picture.width, box.height / picture.height)
+        size = pymupdf.Point(picture.width, picture.height) * fit / 2
+        center = (box.tl + box.br) / 2
+        box = pymupdf.Rect(center - size, center + size)
+
+        return self.change(lambda: self._stamp(page_no, box, picture))
+
+    def _stamp(self, page_no: int, box, picture) -> int:
+        page = self.doc[page_no]
+        data = io.BytesIO()
+        # dilawan putarannya agar tampak tegak di layar
+        picture.rotate(page.rotation, expand=True).save(data, "PNG")
+        return page.add_stamp_annot(box * page.derotation_matrix, stamp=data.getvalue()).xref
+
+    # ---------- gambar yang sudah menjadi isi halaman ----------
+    def _content_info(self, page_no: int) -> list[dict]:
+        """get_image_info tanpa gambar milik anotasi (yang selalu terdaftar paling akhir)."""
+        page = self.doc[page_no]
+        infos = page.get_image_info(xrefs=True)
+        if not infos or (next(page.annots(), None) is None and next(page.widgets(), None) is None):
+            return infos
+        with pymupdf.open() as bare:
+            bare.insert_pdf(self.doc, from_page=page_no, to_page=page_no, annots=False, widgets=False)
+            return infos[: len(bare[0].get_image_info())]
+
+    def content_images(self, page_no: int) -> list[tuple]:
+        """Gambar di dalam isi halaman yang bisa diangkat: (kunci negatif, kotak view).
+
+        Gambar selebar halaman (hasil scan) tidak termasuk: stempel pada hasil
+        scan sudah menjadi satu dengan gambar halamannya.
+        """
+        page = self.doc[page_no]
+        own = {i[0] for i in page.get_images(full=True) if i[9] == 0}
+        found = []
+        for index, info in enumerate(self._content_info(page_no)):
+            a, b, c, d = info["transform"][:4]
+            box = pymupdf.Rect(info["bbox"]) * page.rotation_matrix
+            straight = a > 0 and d > 0 and abs(b) < 0.01 * a and abs(c) < 0.01 * d
+            if info["xref"] in own and straight and abs(box) < 0.6 * abs(page.rect):
+                found.append((-(index + 1), box))
+        return found
+
+    def _lift(self, page_no: int, key: int) -> tuple:
+        """Cabut satu gambar dari isi halaman; kembalikan (kotak view, gambar tampak)."""
+        page = self.doc[page_no]
+        page.clean_contents()
+        infos = self._content_info(page_no)
+        page = self.doc[page_no]
+        info = infos[-key - 1]
+        xref = info["xref"]
+        nth = sum(1 for other in infos[: -key - 1] if other["xref"] == xref)
+        entries = [i for i in page.get_images(full=True) if i[0] == xref and i[9] == 0]
+        item = entries[0]
+        pix = pymupdf.Pixmap(self.doc, xref)
+        if pix.colorspace is None:
+            raise ValueError("Jenis gambar ini belum bisa dipindah")
+        if pix.colorspace.n != 3:
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+        if item[1]:  # topeng transparansi
+            pix = pymupdf.Pixmap(pix, pymupdf.Pixmap(self.doc, item[1]))
+        picture = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGBA")
+        box = pymupdf.Rect(info["bbox"]) * page.rotation_matrix
+
+        stream_xref = page.get_contents()[0]
+        stream = self.doc.xref_stream(stream_xref)
+        # satu gambar bisa dipanggil dengan beberapa nama; hitung semuanya sesuai urutan
+        names = b"|".join(re.escape(i[7].encode()) for i in entries)
+        calls = list(re.finditer(rb"/(?:" + names + rb")\s+Do(?![^\s])", stream))
+        if nth >= len(calls):
+            raise ValueError("Gambar ini tidak bisa dipisahkan dari halaman")
+        hit = calls[nth]
+        self.doc.update_stream(stream_xref, stream[: hit.start()] + stream[hit.end() :])
+        return box, picture.rotate(-page.rotation, expand=True)
+
+    def images(self, page_no: int) -> list[tuple]:
+        """Objek gambar/stempel di halaman: (nomor objek, kotak view)."""
+        page = self.doc[page_no]
+        return [
+            (a.xref, a.rect * page.rotation_matrix)
+            for a in page.annots(types=[pymupdf.PDF_ANNOT_STAMP])
+        ]
+
+    def move_image(self, page_no: int, xref: int, rect) -> int:
+        """Pindah/ubah ukuran; kembalikan nomor objek (berubah untuk gambar isi halaman)."""
+
         def run():
+            if xref < 0:
+                _, picture = self._lift(page_no, xref)
+                return self._stamp(page_no, pymupdf.Rect(rect), picture)
             page = self.doc[page_no]
-            page.insert_image(
-                pymupdf.Rect(rect) * page.derotation_matrix,
-                filename=path,
-                rotate=page.rotation,
-            )
+            for annot in page.annots(types=[pymupdf.PDF_ANNOT_STAMP]):
+                if annot.xref == xref:
+                    annot.set_rect(pymupdf.Rect(rect) * page.derotation_matrix)
+                    annot.update()
+                    return xref
+            raise ValueError("Gambar tidak ditemukan")
+
+        return self.change(run)
+
+    def delete_image(self, page_no: int, xref: int):
+        def run():
+            if xref < 0:
+                self._lift(page_no, xref)
+                return
+            page = self.doc[page_no]
+            for annot in page.annots(types=[pymupdf.PDF_ANNOT_STAMP]):
+                if annot.xref == xref:
+                    page.delete_annot(annot)
+                    return
+            raise ValueError("Gambar tidak ditemukan")
 
         self.change(run)
+
+    @staticmethod
+    def _drop_images(page, area):
+        """Sensor juga harus membuang gambar tempelan yang tertimpa (area belum diputar)."""
+        doomed = [a.xref for a in page.annots(types=[pymupdf.PDF_ANNOT_STAMP]) if a.rect.intersects(area)]
+        for xref in doomed:
+            page.delete_annot(page.load_annot(xref))
 
     # ---------- formulir ----------
     def widget_at(self, page_no: int, point):
@@ -912,7 +1035,10 @@ class PdfDoc:
     def export_word(self, path: str):
         from pdf2docx import Converter
 
-        conv = Converter(stream=self.doc.tobytes())
+        with pymupdf.open(stream=self.doc.tobytes(), filetype="pdf") as flat:
+            flat.bake(annots=True, widgets=False)  # agar gambar tempelan ikut ke Word
+            data = flat.tobytes()
+        conv = Converter(stream=data)
         try:
             conv.convert(path)
         finally:
