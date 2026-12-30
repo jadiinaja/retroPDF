@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
-from PySide6.QtCore import QEventLoop, QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QElapsedTimer, QEventLoop, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
@@ -43,22 +43,8 @@ PDF_FILTER = "PDF (*.pdf)"
 IMAGE_FILTER = "Gambar (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff)"
 ANY_FILTER = "PDF dan gambar (*.pdf *.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff)"
 
-# id, label, butuh seret kotak
-TOOLS = [
-    ("view", "Lihat", False),
-    ("edit", "Edit teks", True),
-    ("text", "Tambah teks", False),
-    ("highlight", "Stabilo", True),
-    ("underline", "Garis bawah", True),
-    ("strikeout", "Coret", True),
-    ("note", "Catatan", False),
-    ("box", "Kotak", True),
-    ("redact", "Sensor", True),
-    ("image", "Gambar/TTD", True),
-    ("form", "Isi formulir", False),
-    ("crop", "Potong", True),
-    ("link", "Tautan", True),
-]
+# alat yang bekerja dengan menyeret kotak
+DRAG_TOOLS = {"edit", "highlight", "underline", "strikeout", "box", "redact", "image", "crop", "link"}
 
 PAGE_SIZES = {
     "A3": (842, 1191), "A4": (595, 842), "A5": (420, 595),
@@ -376,6 +362,10 @@ class MainWindow(QMainWindow):
         self.editor: InlineEditor | None = None
         self.edit_state: dict = {}
         self.target_cache: dict = {}
+        self.thumb_queue: list[int] = []  # thumbnail yang belum digambar
+        self.thumb_owner: PdfDoc | None = None
+        self.thumb_timer = QTimer(self)
+        self.thumb_timer.timeout.connect(self.render_thumbs)
         self.setAcceptDrops(True)
         self.resize(1200, 800)
 
@@ -591,6 +581,7 @@ class MainWindow(QMainWindow):
     def guard(self, func) -> bool:
         """Jalankan operasi, tampilkan galat, lalu gambar ulang."""
         self.finish_edit()
+        self.thumb_timer.stop()  # jangan menggambar halaman yang sedang diubah
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         failure = None
         try:
@@ -621,11 +612,21 @@ class MainWindow(QMainWindow):
         n = len(self.pdf)
         self.page = max(0, min(self.page, n - 1))
         self.thumbs.blockSignals(True)
+        # gambar lama dipakai sementara agar tidak berkedip
+        old = []
+        if self.thumb_owner is self.pdf:
+            old = [self.thumbs.item(i).icon() for i in range(self.thumbs.count())]
+        self.thumb_owner = self.pdf
         self.thumbs.clear()
         for i in range(n):
-            page = self.pdf.doc[i]
-            zoom = self.thumb_width / max(page.rect.width, page.rect.height * 0.75)
-            item = QListWidgetItem(QIcon(to_qpixmap(page, zoom)), str(i + 1))
+            if i < len(old):
+                picture = old[i]
+            else:
+                rect, zoom = self.pdf.doc[i].rect, self.thumb_zoom(i)
+                blank = QPixmap(max(1, round(rect.width * zoom)), max(1, round(rect.height * zoom)))
+                blank.fill(Qt.GlobalColor.white)
+                picture = QIcon(blank)
+            item = QListWidgetItem(picture, str(i + 1))
             item.setData(Qt.ItemDataRole.UserRole, i)
             self.thumbs.addItem(item)
         if n:
@@ -641,6 +642,24 @@ class MainWindow(QMainWindow):
         self.tab_bar.setTabText(self.cur, ("* " if self.pdf.dirty else "") + name.replace("&", "&&"))
         self.tab_bar.setTabToolTip(self.cur, self.pdf.path or "")
         self.render()
+        # halaman di sekitar yang sedang dibuka digambar lebih dulu (diambil dari belakang)
+        self.thumb_queue = sorted(range(n), key=lambda i: abs(i - self.page), reverse=True)
+        self.thumb_timer.start(0)
+
+    def thumb_zoom(self, i: int) -> float:
+        rect = self.pdf.doc[i].rect
+        return self.thumb_width / max(rect.width, rect.height * 0.75)
+
+    def render_thumbs(self):
+        """Gambar thumbnail sedikit demi sedikit agar antarmuka tetap tanggap."""
+        clock = QElapsedTimer()
+        clock.start()
+        while self.thumb_queue and clock.elapsed() < 30:
+            i = self.thumb_queue.pop()
+            if i < min(self.thumbs.count(), len(self.pdf)):
+                self.thumbs.item(i).setIcon(QIcon(to_qpixmap(self.pdf.doc[i], self.thumb_zoom(i))))
+        if not self.thumb_queue:
+            self.thumb_timer.stop()
 
     def render(self):
         if not len(self.pdf):
@@ -691,7 +710,7 @@ class MainWindow(QMainWindow):
         self.tool = key
         if key != "crop":
             self.crop_scope = None
-        self.view.drag_mode = next(t[2] for t in TOOLS if t[0] == key)
+        self.view.drag_mode = key in DRAG_TOOLS
         self.view.pan_area = self.scroll if key == "view" else None
         cursors = {"view": Qt.CursorShape.OpenHandCursor, "edit": Qt.CursorShape.IBeamCursor}
         self.view.base_cursor = cursors.get(key, Qt.CursorShape.CrossCursor)
@@ -1066,6 +1085,7 @@ class MainWindow(QMainWindow):
     def compress(self):
         if not self.need_doc():
             return
+        self.finish_edit()  # sebelum status "belum disimpan" dicatat
         path, _ = QFileDialog.getSaveFileName(self, "Simpan salinan terkompres", "", PDF_FILTER)
         if path:
             original, dirty = self.pdf.path, self.pdf.dirty

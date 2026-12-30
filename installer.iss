@@ -1,5 +1,5 @@
 ; Membuat retroPDF-Setup.exe dengan Inno Setup 6. Jalankan build.ps1 dulu.
-#define Version "1.0.1"
+#define Version "1.0.2"
 #define Base GetEnv('LOCALAPPDATA') + "\retroPDF"
 
 [Setup]

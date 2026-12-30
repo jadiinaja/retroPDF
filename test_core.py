@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import pymupdf
@@ -409,6 +410,94 @@ class CoreTest(unittest.TestCase):
             picture = slide.shapes[0]
             self.assertLessEqual(picture.left + picture.width, deck.slide_width)
             self.assertLessEqual(picture.top + picture.height, deck.slide_height)
+
+    def test_redact_removes_notes_and_fields(self):
+        for whole_page in (False, True):
+            self.pdf.open(str(self.dir / "a.pdf"))
+            page = self.pdf.doc[0]
+            page.add_text_annot((100, 200), "RAHASIA-CATATAN")
+            field = pymupdf.Widget()
+            field.field_type, field.field_name = pymupdf.PDF_WIDGET_TYPE_TEXT, "nik"
+            field.rect, field.field_value = pymupdf.Rect(80, 260, 250, 280), "RAHASIA-ISIAN"
+            page.add_widget(field)
+            if whole_page:
+                self.pdf.redact_pages([0])
+            else:
+                self.pdf.redact(0, (50, 180, 350, 300))
+            saved = str(self.dir / "r.pdf")
+            self.pdf.save(saved)
+            with pymupdf.open(saved) as doc:  # tidak boleh tersisa di objek mana pun
+                for xref in range(1, doc.xref_length()):
+                    raw = doc.xref_object(xref).encode() + (doc.xref_stream(xref) or b"")
+                    self.assertNotIn(b"RAHASIA", raw)
+
+    def test_edit_slightly_tilted_text(self):
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            origin = pymupdf.Point(72, 200)
+            page.insert_text(origin, "agak miring", fontsize=14, morph=(origin, pymupdf.Matrix(1)))
+            doc.save(self.dir / "t.pdf")
+        self.pdf.open(str(self.dir / "t.pdf"))
+        self.pdf.replace_text(self.pdf.text_runs(0)[0], "sudah lurus")
+        self.assertIn("sudah lurus", self.pdf.doc[0].get_text().replace("\xa0", " "))
+
+    def test_ocr_scan_with_page_number(self):
+        pix = self.pdf.doc[0].get_pixmap(dpi=200)
+        self.pdf = PdfDoc()
+        page = self.pdf.doc.new_page()
+        page.insert_image(page.rect, pixmap=pix)
+        self.pdf.stamp("{n} / {total}")
+        self.assertEqual(self.pdf.ocr(), 1)
+        self.assertTrue(self.pdf.search("baris bawah"))
+        self.assertEqual(self.pdf.doc[0].get_text().count("1 / 1"), 1)
+        self.assertEqual(self.pdf.ocr(), 0)  # tidak dobel
+
+    def test_edit_keeps_link(self):
+        self.pdf.add_link(0, (70, 85, 200, 105), "bps.go.id")
+        self.pdf.replace_text(self.pdf.text_runs(0)[0], "B9")
+        self.assertEqual([x["uri"] for x in self.pdf.doc[0].get_links()], ["https://bps.go.id"])
+
+    def test_bookmarks_survive(self):
+        self.pdf.doc.set_toc([[1, "Bab 1", 1], [1, "Bab 2", 2]])
+        with pymupdf.open(self.dir / "b.pdf") as doc:
+            doc.set_toc([[1, "Lampiran", 1]])
+            doc.save(self.dir / "toc.pdf")
+        self.pdf.append([str(self.dir / "toc.pdf")])
+        expected = [[1, "Bab 1", 1], [1, "Bab 2", 2], [1, "Lampiran", 3]]
+        self.assertEqual(self.pdf.doc.get_toc(), expected)
+        self.pdf.set_page_size([0, 2], 420, 595)
+        self.assertEqual(self.pdf.doc.get_toc(), expected)
+
+    def test_undo_memory_limit(self):
+        with unittest.mock.patch("core.MAX_UNDO_BYTES", 1):
+            self.pdf.rotate([0], 90)
+            self.pdf.rotate([0], 90)
+        self.assertEqual(len(self.pdf._undo), 1)
+
+    def test_extract_and_split_keep_password(self):
+        self.pdf.set_password("kunci")
+        self.pdf.extract([0], str(self.dir / "e.pdf"))
+        files = self.pdf.split(str(self.dir), 1, "s")
+        for path in [str(self.dir / "e.pdf"), *files]:
+            with pymupdf.open(path) as doc:
+                self.assertTrue(doc.needs_pass)
+
+    def test_no_half_finished_output(self):
+        (self.dir / "s_002.pdf").write_bytes(b"")
+        (self.dir / "i_002.png").write_bytes(b"")
+        with self.assertRaises(FileExistsError):
+            self.pdf.split(str(self.dir), 1, "s")
+        with self.assertRaises(FileExistsError):
+            self.pdf.export_images(str(self.dir), "i")
+        self.assertFalse((self.dir / "s_001.pdf").exists())
+        self.assertFalse((self.dir / "i_001.png").exists())
+
+    def test_wrong_password_message(self):
+        self.pdf.set_password("kunci")
+        self.pdf.save(str(self.dir / "locked.pdf"))
+        other = PdfDoc()
+        with self.assertRaisesRegex(ValueError, "Password salah"):
+            other.append([str(self.dir / "locked.pdf")], password_for=lambda _: "salah")
 
     def test_ranges(self):
         self.assertEqual(parse_ranges("1-3, 5", 5), [0, 1, 2, 4])

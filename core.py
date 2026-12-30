@@ -19,6 +19,7 @@ from PIL import Image, ImageOps
 
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}
 MAX_UNDO = 30
+MAX_UNDO_BYTES = 500_000_000  # tiap langkah menyimpan seluruh dokumen
 FONT_DIR = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 
 # keluarga font Windows: (biasa, tebal, miring, tebal-miring)
@@ -201,6 +202,24 @@ def open_as_pdf(path: str, password: str | None = None) -> pymupdf.Document:
     return doc
 
 
+def _open_source(path: str, password_for=None) -> pymupdf.Document:
+    """Buka berkas yang akan disisipkan; tanyakan password bila perlu."""
+    try:
+        return open_as_pdf(path)
+    except PermissionError:
+        try:
+            return open_as_pdf(path, password_for(path) if password_for else None)
+        except PermissionError:
+            raise ValueError(f"Password salah atau dibatalkan: {Path(path).name}") from None
+
+
+def _check_free(targets):
+    """Periksa semua nama dulu agar tidak berhenti di tengah dengan hasil setengah jadi."""
+    for target in targets:
+        if os.path.exists(target):
+            raise FileExistsError(f"Berkas sudah ada: {target}")
+
+
 class PdfDoc:
     def __init__(self):
         self.doc = pymupdf.open()
@@ -235,12 +254,7 @@ class PdfDoc:
         options = {"garbage": 4 if compress else 3, "deflate": True}
         if compress:
             options.update(deflate_images=True, deflate_fonts=True, use_objstms=True)
-        if self.password:
-            options.update(
-                encryption=pymupdf.PDF_ENCRYPT_AES_256,
-                user_pw=self.password,
-                owner_pw=self.password,
-            )
+        options.update(self._encryption())
         folder = os.path.dirname(os.path.abspath(path))
         fd, tmp = tempfile.mkstemp(suffix=".pdf", dir=folder)
         os.close(fd)
@@ -252,6 +266,11 @@ class PdfDoc:
                 os.remove(tmp)
         self.path = path
         self.dirty = False
+
+    def _encryption(self) -> dict:
+        if not self.password:
+            return {}
+        return {"encryption": pymupdf.PDF_ENCRYPT_AES_256, "user_pw": self.password, "owner_pw": self.password}
 
     # ---------- undo ----------
     def _snapshot(self) -> bytes:
@@ -270,6 +289,9 @@ class PdfDoc:
             raise
         self._undo.append(before)
         del self._undo[:-MAX_UNDO]
+        total = sum(map(len, self._undo))
+        while total > MAX_UNDO_BYTES and len(self._undo) > 1:  # satu langkah selalu bisa diurungkan
+            total -= len(self._undo.pop(0))
         self._redo.clear()
         self.dirty = True
         return result
@@ -290,14 +312,15 @@ class PdfDoc:
     def append(self, paths: list[str], at: int | None = None, password_for=None):
         def run():
             pos = len(self.doc) if at is None else at
+            added = []  # bookmark berkas sisipan; insert_pdf tidak ikut membawanya
             for path in paths:
-                try:
-                    src = open_as_pdf(path)
-                except PermissionError:
-                    src = open_as_pdf(path, password_for(path) if password_for else None)
-                with src:
+                with _open_source(path, password_for) as src:
                     self.doc.insert_pdf(src, start_at=pos)
+                    for level, title, page, dest in src.get_toc(simple=False):
+                        added.append([level, title, page + pos if page > 0 else page, dest])
                     pos += len(src)
+            if added:
+                self.doc.set_toc(self.doc.get_toc(simple=False) + added)
 
         self.change(run)
 
@@ -329,11 +352,7 @@ class PdfDoc:
         """Ganti satu halaman dengan isi berkas lain."""
 
         def run():
-            try:
-                src = open_as_pdf(path)
-            except PermissionError:
-                src = open_as_pdf(path, password_for(path) if password_for else None)
-            with src:
+            with _open_source(path, password_for) as src:
                 count = len(src)
                 self.doc.insert_pdf(src, start_at=page_no)
             self.doc.delete_page(page_no + count)
@@ -393,7 +412,7 @@ class PdfDoc:
             for i in sorted(set(pages)):
                 page = self.doc[i]
                 area = page.rect * page.derotation_matrix
-                self._drop_images(page, area)
+                self._drop_objects(page, area)
                 page.add_redact_annot(area, fill=(0, 0, 0))
                 page.apply_redactions(
                     images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
@@ -406,6 +425,7 @@ class PdfDoc:
         """Ubah ukuran kertas; isi halaman diskalakan pas. Mengikuti arah halaman."""
 
         def run():
+            toc = self.doc.get_toc(simple=False)
             for i in sorted(set(pages)):
                 src = self.doc[i]  # ukuran tampilan (sudah memperhitungkan putaran)
                 rotation = src.rotation
@@ -427,6 +447,10 @@ class PdfDoc:
                             new.insert_link({**link, "from": pymupdf.Rect(link["from"]) * shift})
                 new.set_rotation(rotation)
                 self.doc.delete_page(i + 1)
+            if toc:  # bookmark ke halaman yang dibentuk ulang tidak lagi menunjuk ke mana pun
+                self.doc.set_toc(
+                    [e[:3] if e[3].get("kind") == pymupdf.LINK_GOTO else e for e in toc]
+                )
 
         self.change(run)
 
@@ -434,16 +458,14 @@ class PdfDoc:
         with pymupdf.open() as out:
             for i in pages:
                 out.insert_pdf(self.doc, from_page=i, to_page=i)
-            out.save(path, garbage=3, deflate=True)
+            out.save(path, garbage=3, deflate=True, **self._encryption())
 
     def split(self, folder: str, every: int, stem: str) -> list[str]:
-        files = []
-        for n, start in enumerate(range(0, len(self.doc), every), 1):
-            target = os.path.join(folder, f"{stem}_{n:03d}.pdf")
-            if os.path.exists(target):
-                raise FileExistsError(f"Berkas sudah ada: {target}")
+        starts = range(0, len(self.doc), every)
+        files = [os.path.join(folder, f"{stem}_{n:03d}.pdf") for n in range(1, len(starts) + 1)]
+        _check_free(files)
+        for start, target in zip(starts, files):
             self.extract(list(range(start, min(start + every, len(self.doc)))), target)
-            files.append(target)
         return files
 
     # ---------- edit isi ----------
@@ -484,7 +506,7 @@ class PdfDoc:
                     found.append(
                         TextRun(
                             page_no, text, tuple(box), tuple(s["origin"]), s["font"], s["size"],
-                            s["color"], s["flags"], round(math.degrees(math.atan2(-dy, dx))),
+                            s["color"], s["flags"], round(math.degrees(math.atan2(-dy, dx)) / 90) * 90,
                         )
                     )
         return found
@@ -536,10 +558,8 @@ class PdfDoc:
             else:
                 trim = box.width * 0.2
                 area = box + (trim, 0.2, -trim, -0.2)
-            page.add_redact_annot(area, fill=False)
-            page.apply_redactions(
-                images=pymupdf.PDF_REDACT_IMAGE_NONE,
-                graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+            self._redact_keeping_links(
+                run.page, area, False, pymupdf.PDF_REDACT_IMAGE_NONE, pymupdf.PDF_REDACT_LINE_ART_NONE
             )
             if not new_text:
                 return
@@ -560,6 +580,18 @@ class PdfDoc:
             page.set_rotation(rotation)
 
         self.change(run_change)
+
+    def _redact_keeping_links(self, page_no: int, area, fill, images, graphics):
+        """Hapus isi di dalam area untuk ditulis ulang; tautannya dipasang kembali."""
+        page = self.doc[page_no]
+        links = page.get_links()
+        page.add_redact_annot(area, fill=fill)
+        page.apply_redactions(images=images, graphics=graphics)
+        page = self.doc[page_no]
+        kept = {link["xref"] for link in page.get_links()}
+        for link in links:
+            if link["xref"] not in kept:
+                page.insert_link({k: v for k, v in link.items() if k not in ("xref", "id")})
 
     # ---------- halaman hasil scan ----------
     def is_scan(self, page_no: int) -> bool:
@@ -669,10 +701,12 @@ class PdfDoc:
             font = load_font(system_font(font_name, flags))
             page = self.doc[page_no]
             box = pymupdf.Rect(area.ink) + (-0.8, -0.8, 0.8, 0.8)
-            page.add_redact_annot(box * page.derotation_matrix, fill=area.background)
-            page.apply_redactions(
-                images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
-                graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+            self._redact_keeping_links(
+                page_no,
+                box * page.derotation_matrix,
+                area.background,
+                pymupdf.PDF_REDACT_IMAGE_PIXELS,
+                pymupdf.PDF_REDACT_LINE_ART_NONE,
             )
             if not text:
                 return
@@ -750,7 +784,7 @@ class PdfDoc:
         def run():
             page = self.doc[page_no]
             area = pymupdf.Rect(rect) * page.derotation_matrix
-            self._drop_images(page, area)
+            self._drop_objects(page, area)
             page.add_redact_annot(area, fill=(0, 0, 0))
             page.apply_redactions(
                 images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
@@ -894,12 +928,20 @@ class PdfDoc:
 
         self.change(run)
 
-    @staticmethod
-    def _drop_images(page, area):
-        """Sensor juga harus membuang gambar tempelan yang tertimpa (area belum diputar)."""
-        doomed = [a.xref for a in page.annots(types=[pymupdf.PDF_ANNOT_STAMP]) if a.rect.intersects(area)]
-        for xref in doomed:
+    def _drop_objects(self, page, area):
+        """Sensor juga membuang stempel, catatan, dan kolom formulir yang tertimpa (area belum diputar)."""
+        for xref in [a.xref for a in page.annots() if a.rect.intersects(area)]:
             page.delete_annot(page.load_annot(xref))
+        for xref in [w.xref for w in page.widgets() if w.rect.intersects(area)]:
+            # isian dikosongkan dulu: objek kolomnya bisa tetap tersimpan di dalam berkas
+            node = xref
+            while node:
+                for key in ("V", "DV"):
+                    if self.doc.xref_get_key(node, key)[0] != "null":
+                        self.doc.xref_set_key(node, key, "null")
+                kind, value = self.doc.xref_get_key(node, "Parent")
+                node = int(value.split()[0]) if kind == "xref" else 0
+            page.delete_widget(page.load_widget(xref))
 
     # ---------- formulir ----------
     def widget_at(self, page_no: int, point):
@@ -972,18 +1014,15 @@ class PdfDoc:
         Path(path).write_text("\f".join(p.get_text() for p in self.doc).replace("\xa0", " "), encoding="utf-8")
 
     def export_images(self, folder: str, stem: str, dpi: int = 150) -> list[str]:
-        files = []
-        for i, page in enumerate(self.doc):
-            target = os.path.join(folder, f"{stem}_{i + 1:03d}.png")
-            if os.path.exists(target):
-                raise FileExistsError(f"Berkas sudah ada: {target}")
+        files = [os.path.join(folder, f"{stem}_{i + 1:03d}.png") for i in range(len(self.doc))]
+        _check_free(files)
+        for page, target in zip(self.doc, files):
             page.get_pixmap(dpi=dpi).save(target)
-            files.append(target)
         return files
 
     def extract_images(self, folder: str, stem: str) -> list[str]:
         """Simpan semua gambar yang ada di dalam dokumen."""
-        files, seen = [], set()
+        found, seen = [], set()  # (tujuan, isi)
         for page in self.doc:
             for item in page.get_images(full=True):
                 if item[0] in seen:
@@ -992,12 +1031,12 @@ class PdfDoc:
                 image = self.doc.extract_image(item[0])
                 if not image:
                     continue
-                target = os.path.join(folder, f"{stem}_gambar_{len(files) + 1:03d}.{image['ext']}")
-                if os.path.exists(target):
-                    raise FileExistsError(f"Berkas sudah ada: {target}")
-                Path(target).write_bytes(image["image"])
-                files.append(target)
-        return files
+                target = os.path.join(folder, f"{stem}_gambar_{len(found) + 1:03d}.{image['ext']}")
+                found.append((target, image["image"]))
+        _check_free(target for target, _ in found)
+        for target, data in found:
+            Path(target).write_bytes(data)
+        return [target for target, _ in found]
 
     def export_excel(self, path: str):
         """Tabel menjadi sel; halaman tanpa tabel ditulis satu baris per sel."""
@@ -1069,9 +1108,17 @@ class PdfDoc:
                 if progress:
                     progress(n, len(targets))
                 page = self.doc[i]
+                typed = []  # teks biasa di atas scan, mis. nomor halaman
                 if page.get_text().strip():
-                    continue
-                lines = self.ocr_lines(i)
+                    # sudah punya lapisan OCR, atau memang halaman teks
+                    if any(t["type"] == 3 for t in page.get_texttrace()) or not self.is_scan(i):
+                        continue
+                    typed = [pymupdf.Rect(r.bbox) * page.rotation_matrix for r in self.text_runs(i)]
+                lines = [
+                    (text, box)
+                    for text, box in self.ocr_lines(i)
+                    if not any(abs(box & r) > 0.3 * abs(box) for r in typed if box.intersects(r))
+                ]
                 rotation = page.rotation
                 back = page.derotation_matrix
                 page.set_rotation(0)
