@@ -20,6 +20,7 @@ from PIL import Image, ImageOps
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}
 MAX_UNDO = 30
 MAX_UNDO_BYTES = 500_000_000  # tiap langkah menyimpan seluruh dokumen
+ACTION = re.compile(r"/S\s*/(JavaScript|Launch)\b")  # aksi PDF yang bisa menjalankan sesuatu
 FONT_DIR = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 
 # keluarga font Windows: (biasa, tebal, miring, tebal-miring)
@@ -211,6 +212,27 @@ def _open_source(path: str, password_for=None) -> pymupdf.Document:
             return open_as_pdf(path, password_for(path) if password_for else None)
         except PermissionError:
             raise ValueError(f"Password salah atau dibatalkan: {Path(path).name}") from None
+
+
+def _objects(doc):
+    for xref in range(1, doc.xref_length()):
+        try:
+            yield xref, doc.xref_object(xref, compressed=True)
+        except Exception:  # objek rusak di berkas orang lain
+            continue
+
+
+def risky_content(doc) -> list[str]:
+    """Jenis isi aktif di dalam PDF. Ini bukan pemindai virus."""
+    found = set()
+    if doc.embfile_count():
+        found.add("lampiran berkas")
+    for _, source in _objects(doc):
+        if re.search(r"/Subtype\s*/FileAttachment\b", source):
+            found.add("lampiran berkas")
+        for kind in ACTION.findall(source):
+            found.add("script (JavaScript)" if kind == "JavaScript" else "perintah menjalankan program")
+    return sorted(found)
 
 
 def _check_free(targets):
@@ -412,6 +434,8 @@ class PdfDoc:
             for i in sorted(set(pages)):
                 page = self.doc[i]
                 area = page.rect * page.derotation_matrix
+                self._purge_copies(page.get_text(clip=area))
+                page = self.doc[i]
                 self._drop_objects(page, area)
                 page.add_redact_annot(area, fill=(0, 0, 0))
                 page.apply_redactions(
@@ -784,12 +808,68 @@ class PdfDoc:
         def run():
             page = self.doc[page_no]
             area = pymupdf.Rect(rect) * page.derotation_matrix
+            self._purge_copies(page.get_text(clip=area))
+            page = self.doc[page_no]
             self._drop_objects(page, area)
             page.add_redact_annot(area, fill=(0, 0, 0))
             page.apply_redactions(
                 images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
                 graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
             )
+
+        self.change(run)
+
+    def _purge_copies(self, text: str):
+        """Buang salinan teks yang disensor dari metadata, bookmark, dan catatan."""
+        self.doc.del_xml_metadata()
+        lines = [s.strip() for s in text.replace("\xa0", " ").splitlines() if len(s.strip()) >= 3]
+        if not lines:
+            return
+        # shortcut: hanya cocok persis per baris; salinan yang ditulis lain (dan teks tag aksesibilitas) lolos
+        # kata utuh saja ("Ani" tidak merusak "Daniel"); garis bawah dianggap pemisah
+        words = "|".join(map(re.escape, sorted(lines, key=len, reverse=True)))
+        pattern = re.compile(rf"(?<![^\W_])(?:{words})(?![^\W_])", re.IGNORECASE)
+
+        def clean(value):
+            return pattern.sub("[disensor]", value) if isinstance(value, str) else value
+
+        meta = self.doc.metadata
+        if any(clean(v) != v for v in meta.values()):
+            self.doc.set_metadata({k: clean(v) for k, v in meta.items()})
+        toc = self.doc.get_toc(simple=False)
+        if any(clean(e[1]) != e[1] for e in toc):
+            self.doc.set_toc([[e[0], clean(e[1]), *e[2:]] for e in toc])
+        for page in self.doc:
+            for annot in page.annots():
+                info = annot.info
+                changed = {k: clean(info[k]) for k in ("content", "title", "subject") if clean(info[k]) != info[k]}
+                if changed:
+                    annot.set_info(**changed)
+                    annot.update()
+
+    # ---------- isi berbahaya ----------
+    def sanitize(self):
+        """Buang script, perintah menjalankan program, dan lampiran."""
+
+        def run():
+            for name in self.doc.embfile_names():
+                self.doc.embfile_del(name)
+            for page in self.doc:
+                for xref in [a.xref for a in page.annots(types=[pymupdf.PDF_ANNOT_FILE_ATTACHMENT])]:
+                    page.delete_annot(page.load_annot(xref))
+            catalog = self.doc.pdf_catalog()
+            if self.doc.xref_get_key(catalog, "Names/JavaScript")[0] != "null":
+                self.doc.xref_set_key(catalog, "Names/JavaScript", "null")
+            for xref, source in list(_objects(self.doc)):
+                if not ACTION.search(source):
+                    continue
+                if self.doc.xref_get_key(xref, "S")[1] in ("/JavaScript", "/Launch"):
+                    self.doc.update_object(xref, "<<>>")
+                    continue
+                for key in ("A", "OpenAction", "AA", "Next"):  # aksi yang ditulis langsung di objek induk
+                    kind, value = self.doc.xref_get_key(xref, key)
+                    if kind in ("dict", "array") and ACTION.search(value):
+                        self.doc.xref_set_key(xref, key, "null")
 
         self.change(run)
 

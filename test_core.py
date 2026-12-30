@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pymupdf
 
-from core import PdfDoc, parse_ranges
+from core import PdfDoc, parse_ranges, risky_content
 
 
 def make_pdf(path, labels, rotation=0):
@@ -98,6 +98,50 @@ class CoreTest(unittest.TestCase):
         out = self.pdf.doc[0].get_text().replace("\xa0", " ")
         for expected in ("teks baru", "RAHASIA", "1 / 2"):
             self.assertIn(expected, out)
+
+    def test_sanitize_removes_active_content(self):
+        doc = self.pdf.doc
+        catalog = doc.pdf_catalog()
+        doc.xref_set_key(catalog, "OpenAction", "<</S/JavaScript/JS(app.alert(1))>>")
+        doc[0].insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(0, 0, 50, 50), "uri": "https://bps.go.id"})
+        doc[0].insert_link({"kind": pymupdf.LINK_LAUNCH, "from": pymupdf.Rect(60, 0, 90, 50), "file": "virus.exe"})
+        doc.embfile_add("a.exe", b"MZ")
+        doc[1].add_file_annot((50, 50), b"MZ", "b.exe")
+        self.assertEqual(len(risky_content(doc)), 3)
+        self.pdf.sanitize()
+        out = str(self.dir / "clean.pdf")
+        self.pdf.save(out)
+        with pymupdf.open(out) as clean:
+            self.assertEqual(risky_content(clean), [])
+            self.assertEqual([x["uri"] for x in clean[0].get_links() if "uri" in x], ["https://bps.go.id"])
+        raw = Path(out).read_bytes()
+        self.assertNotIn(b"virus.exe", raw)
+        self.assertNotIn(b"app.alert", raw)
+
+    def test_redact_removes_copies(self):
+        doc = self.pdf.doc
+        doc.set_metadata({"title": "Surat A1x"})
+        doc[0].insert_text((72, 300), "RAHASIA123", fontsize=14)
+        doc.set_metadata({"title": "Surat RAHASIA123"})
+        doc.set_toc([[1, "Bab rahasia123", 1]])
+        doc.set_xml_metadata("<x>RAHASIA123</x>")
+        doc[1].add_text_annot((50, 50), "lihat RAHASIA123")
+        for redact in (
+            lambda: self.pdf.redact(0, tuple(self.pdf.doc[0].search_for("RAHASIA123")[0])),
+            lambda: self.pdf.redact_pages([0]),
+        ):
+            redact()
+            doc = self.pdf.doc
+            left = [doc.metadata["title"], doc.get_toc()[0][1], doc.get_xml_metadata()]
+            left += [a.info["content"] for a in doc[1].annots()]
+            self.assertNotIn("rahasia123", " ".join(left).lower())
+            self.pdf.undo()
+
+    def test_redact_copies_whole_words_only(self):
+        self.pdf.doc[0].insert_text((72, 300), "Ani", fontsize=14)
+        self.pdf.doc.set_metadata({"title": "Daniel, ANI, berkas_ani.pdf"})
+        self.pdf.redact(0, tuple(self.pdf.doc[0].search_for("Ani")[0]))
+        self.assertEqual(self.pdf.doc.metadata["title"], "Daniel, [disensor], berkas_[disensor].pdf")
 
     def test_password_roundtrip(self):
         locked = str(self.dir / "locked.pdf")

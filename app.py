@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core import FONT_CHOICES, IMAGE_EXT, PdfDoc, TextRun, parse_ranges, plain_family, run_style, system_font
+from core import FONT_CHOICES, IMAGE_EXT, PdfDoc, TextRun, parse_ranges, plain_family, risky_content, run_style, system_font
 from ribbon import Ribbon, icon
 
 PDF_FILTER = "PDF (*.pdf)"
@@ -1063,6 +1063,29 @@ class MainWindow(QMainWindow):
             self.load_doc()
         else:
             self.add_doc(pdf)
+        self.warn_risky()
+
+    def warn_risky(self):
+        found = risky_content(self.pdf.doc)
+        if not found:
+            return
+        box = QMessageBox(
+            QMessageBox.Icon.Warning,
+            "retroPDF",
+            f"Dokumen ini berisi {', '.join(found)}.\n\n"
+            "Bersihkan bila berkas berasal dari orang yang tidak Anda percaya, lalu simpan.\n"
+            "Ini bukan pemindaian virus.",
+            parent=self,
+        )
+        clean = box.addButton("Bersihkan", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(box.addButton("Biarkan", QMessageBox.ButtonRole.RejectRole))
+        box.exec()
+        if box.clickedButton() is clean and self.guard(self.pdf.sanitize):
+            left = risky_content(self.pdf.doc)
+            if left:
+                self.error(f"Masih tersisa: {', '.join(left)}")
+            else:
+                self.statusBar().showMessage("Sudah dibersihkan. Berlaku setelah disimpan", 8000)
 
     def open_dialog(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Buka", "", ANY_FILTER)
@@ -1180,7 +1203,8 @@ class MainWindow(QMainWindow):
         return paths
 
     def add_files(self, paths: list[str], at: int | None = None):
-        self.guard(lambda: self.pdf.append(paths, at, self.ask_password))
+        if self.guard(lambda: self.pdf.append(paths, at, self.ask_password)):
+            self.warn_risky()
 
     def append(self):
         paths = self.pick_files()
@@ -1227,7 +1251,8 @@ class MainWindow(QMainWindow):
             return
         path, _ = QFileDialog.getOpenFileName(self, "Pilih pengganti halaman ini", "", ANY_FILTER)
         if path:
-            self.guard(lambda: self.pdf.replace_page(self.page, path, self.ask_password))
+            if self.guard(lambda: self.pdf.replace_page(self.page, path, self.ask_password)):
+                self.warn_risky()
 
     def split(self):
         if not self.need_doc():
